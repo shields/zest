@@ -118,7 +118,8 @@ by the inventory Zigbee2MQTT republishes. Configuring reporting also binds the
 cluster to the coordinator. Zest does not remove reporting that the file stops
 listing.
 
-A Zigbee2MQTT Reconfigure, a re-pair or a new converter version resets
+A Zigbee2MQTT Reconfigure, a re-pair, a firmware update (after which Zigbee2MQTT
+interviews and configures the device again) or a new converter version resets
 reporting to the converter's defaults; `zest apply` restores it.
 
 The exit status is 0 when everything matches or every write was confirmed, 1
