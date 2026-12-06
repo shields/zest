@@ -60,8 +60,13 @@ rules:
   device's own exposes: within a numeric range and on its step, one of an
   enum's values, or a binary's on or off value. Zest checks every device
   separately, since exposes can depend on firmware. Composite properties are
-  not supported. Keys that hold live state, such as `state`, `brightness` and
-  `color_temp`, are refused, with or without an endpoint suffix such as `_l1`.
+  not supported. Reserved keys are refused, with or without an endpoint suffix
+  such as `_l1`.
+- `reserved` lists the keys no rule may set: live state, and any value that a
+  home controller changes as conditions change, which a fixed value would
+  fight. When the file has no `reserved`, it is `brightness`, `color`,
+  `color_mode`, `color_temp`, `effect`, `state` and `transition`. A list
+  replaces these, so repeat any of them that should stay reserved.
 - `reporting` entries are in the device's raw units, with intervals in seconds.
   The `attribute` is a ZCL attribute name, not a number. Omit `change` for a
   discrete attribute. A `max` of 65535, which turns reporting off, is refused,

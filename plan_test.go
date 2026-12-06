@@ -106,7 +106,7 @@ func TestResolveProblems(t *testing.T) {
 		"{label: x}":       "label is a text, which zest does not set",
 		"{inner: 1}":       "inner is not exposed",
 		"{rampRate: true}": "rampRate must be a number",
-		"{state_l1: 'ON'}": "state_l1 is live state, not a setting",
+		"{state_l1: 'ON'}": "state_l1 is reserved",
 	} {
 		c := config(t, "rules: [{match: {name: hall/dimmer}, settings: "+settings+"}]")
 		_, _, err := Resolve(c, devices(t), "")
@@ -119,6 +119,23 @@ func TestResolveProblems(t *testing.T) {
 		if !errors.Is(err, ErrPlan) || !strings.Contains(err.Error(), "rule 1: hall/dimmer: "+want) {
 			t.Errorf("%s: %v", settings, err)
 		}
+	}
+	for text, want := range map[string]string{
+		"reserved: []":         "",
+		"reserved: [rampRate]": "",
+		"reserved: [state]":    "rule 1: hall/dimmer: state_l1 is reserved",
+	} {
+		c := config(t, text+"\nrules: [{match: {name: hall/dimmer}, settings: {state_l1: 'ON'}}]")
+		_, _, err := Resolve(c, devices(t), "")
+		if (want == "" && err != nil) || (want != "" && (err == nil || !strings.Contains(err.Error(), want))) {
+			t.Errorf("%s: %v", text, err)
+		}
+	}
+	built := &Config{Rules: []Rule{{
+		Match: Match{Name: List{"hall/dimmer"}}, Settings: map[string]any{"state_l1": "ON"},
+	}}}
+	if _, _, err := Resolve(built, devices(t), ""); err == nil || !strings.Contains(err.Error(), "state_l1 is reserved") {
+		t.Errorf("a Config that did not come from Load: %v", err)
 	}
 	for _, tc := range []struct{ rule, want string }{
 		{"{match: {model: NONE}, settings: {a: 1}}", "rule 1: matches no device"},
@@ -220,7 +237,7 @@ func TestParseDevicesPresets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, problem := validate(devices[0].properties(), "color_temp_startup_l1", 65535)
+			_, problem := validate(devices[0].properties(), defaultReserved, "color_temp_startup_l1", 65535)
 			if (problem == "") != tc.accepted {
 				t.Fatalf("problem %q", problem)
 			}

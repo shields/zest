@@ -88,6 +88,7 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 		return nil, nil, fmt.Errorf("%w: bad device pattern %q", ErrPlan, only)
 	}
 	var notes, problems []string
+	reserved := c.reservedKeys()
 	byAddress := map[string]*Target{}
 	for i, r := range c.Rules {
 		label := ruleLabel(i, r)
@@ -113,7 +114,7 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 				t = &Target{Device: d}
 				byAddress[d.Address] = t
 			}
-			problems = append(problems, t.add(label, r)...)
+			problems = append(problems, t.add(label, r, reserved)...)
 		}
 		if matched == 0 {
 			problems = append(problems, label+": matches no device")
@@ -176,12 +177,12 @@ func unusable(d *Device) string {
 	}
 }
 
-func (t *Target) add(label string, r Rule) []string {
+func (t *Target) add(label string, r Rule, reserved List) []string {
 	var problems []string
 	props := t.Device.properties()
 	for _, key := range sortedKeys(r.Settings) {
 		value := r.Settings[key]
-		e, why := validate(props, key, value)
+		e, why := validate(props, reserved, key, value)
 		if why != "" {
 			problems = append(problems, fmt.Sprintf("%s: %s: %s", label, t.Device.Name, why))
 			continue
@@ -226,13 +227,13 @@ func (r Reporting) sameAttribute(o Reporting) bool {
 
 // validate checks a desired value against the expose Zigbee2MQTT publishes
 // for it, since Zigbee2MQTT passes /set values to the device unchecked.
-func validate(props map[string]Expose, key string, value any) (Expose, string) {
+func validate(props map[string]Expose, reserved List, key string, value any) (Expose, string) {
 	e, ok := props[key]
 	switch {
 	case !ok:
 		return e, key + " is not exposed"
 	case slices.Contains(reserved, e.Name):
-		return e, key + " is live state, not a setting"
+		return e, key + " is reserved"
 	case e.Access&(accessState|accessSet) != accessState|accessSet:
 		return e, key + " is not both published and settable"
 	}
