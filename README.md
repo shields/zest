@@ -158,9 +158,19 @@ the `+` patterns would otherwise allow.
 ```sh
 make install
 make lint test build
+make test-image
 ```
 
 The tests need `mosquitto` and `mosquitto_pub` on `PATH`. `make install` needs
 npm, to install Prettier from the lockfile in `tools/format`, and `make lint`
 needs the GitHub CLI with the actions-lock extension, which
 `make actions-lock-install` installs.
+
+The image test uses Docker. It builds a non-root Distroless image with ko and
+runs `zest check` and `zest apply` in it against a disposable broker holding a
+synthetic inventory. `make image` loads `ko.local/zest:latest` into the local
+Docker daemon. For each revision on `main`, CI builds the multi-platform image
+once, runs the image test against its amd64 variant and copies the image and its
+SBOMs unchanged to `ghcr.io/shields/zest`, tagged with its
+GitCalVer version, `YYYYMMDD.N`. The entry point is `zest`, so a
+container's arguments are the command line, such as `apply -yes`.

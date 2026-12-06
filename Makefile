@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-.PHONY: build test lint fmt install run actions-lock actions-lock-install actions-lock-verify-local actions-lock-verify
+.PHONY: test-image image build test lint fmt install run actions-lock actions-lock-install actions-lock-verify-local actions-lock-verify
 install: install-formatter
 	go tool lefthook install
 .PHONY: install-formatter
 install-formatter:
 	npm ci --prefix tools/format --include=dev --ignore-scripts
+test-image: image
+	sh scripts/test-image.sh ko.local/zest:latest
+image:
+	KO_DOCKER_REPO=ko.local go tool -modfile=tools/image/go.mod ko build --platform=linux/$(shell go env GOARCH) --base-import-paths ./cmd/zest
 build:
 	go build ./...
 test:
