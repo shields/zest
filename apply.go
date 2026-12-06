@@ -28,7 +28,6 @@ import (
 )
 
 var (
-	errBusy     = errors.New("a firmware update is in progress or queued")
 	errChanged  = errors.New("the devices changed while waiting for confirmation; run apply again")
 	errNoPrompt = errors.New("standard input is not a terminal; pass -yes to apply without asking")
 )
@@ -153,10 +152,12 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 		out.printf("Nothing to change.\n")
 		return true, nil
 	}
-	if busy := p.view.busy(); len(busy) > 0 {
-		return false, fmt.Errorf("%w: %s", errBusy, strings.Join(busy, ", "))
-	}
 	out.table(todo)
+	for _, name := range p.view.busy() {
+		if slices.ContainsFunc(todo, func(it Item) bool { return it.Device == name }) {
+			out.printf("note: %s has a firmware update in progress or queued, so nothing is written to it\n", name)
+		}
+	}
 	if out.failed() {
 		return false, nil
 	}
@@ -249,9 +250,6 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 	if err != nil {
 		return outcome{}, err
 	}
-	if busy := p.view.busy(); len(busy) > 0 {
-		return outcome{}, fmt.Errorf("%w: %s", errBusy, strings.Join(busy, ", "))
-	}
 	i := slices.IndexFunc(p.items, func(it Item) bool { return it.Address == want.Address && it.Key == want.Key })
 	if i < 0 {
 		return outcome{"not written: no longer planned", false}, nil
@@ -262,6 +260,8 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 		return outcome{"already ok", true}, nil
 	case it.Status == StatusUnreadable:
 		return outcome{"not written: no state from the device", false}, nil
+	case slices.Contains(p.view.busy(), it.Device):
+		return outcome{"not written: a firmware update is in progress or queued", false}, nil
 	case it.Setting != nil:
 		return s.set(ctx, o, it)
 	default:
