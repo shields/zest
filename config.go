@@ -37,17 +37,15 @@ const maxReportInterval = 65535
 // would never be found.
 var attributeName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 
-// reserved are keys that hold live state or that a home controller sets as
-// conditions change, so a fixed value would fight it.
-var reserved = []string{
-	"brightness", "color", "color_mode", "color_temp", "effect", "ledColorWhenOff", "ledColorWhenOn", "state",
-	"transition",
-}
+var defaultReserved = List{"brightness", "color", "color_mode", "color_temp", "effect", "state", "transition"}
 
 // Config is the desired state: rules applied in order, the later rule winning
-// for the same device and key.
+// for the same device and key. Reserved names keys that no rule may set, such
+// as live state or a value a home controller changes as conditions change,
+// which a fixed value would fight.
 type Config struct {
-	Rules []Rule `yaml:"rules"`
+	Reserved List   `yaml:"reserved"`
+	Rules    []Rule `yaml:"rules"`
 }
 
 // Rule selects devices and gives the settings and reporting they should have.
@@ -122,17 +120,30 @@ func Load(r io.Reader) (*Config, error) {
 	return &c, nil
 }
 
+func (c *Config) reservedKeys() List {
+	if c.Reserved == nil {
+		return defaultReserved
+	}
+	return c.Reserved
+}
+
 func (c *Config) lint() error {
 	if len(c.Rules) == 0 {
 		return fmt.Errorf("%w: no rules", ErrConfig)
 	}
+	reserved := c.reservedKeys()
 	var problems []string
+	for _, key := range reserved {
+		if key == "" {
+			problems = append(problems, "reserved: empty key")
+		}
+	}
 	for i, r := range c.Rules {
 		label := fmt.Sprintf("rule %d", i+1)
 		if r.Name != "" {
 			label += fmt.Sprintf(" (%s)", r.Name)
 		}
-		for _, p := range r.problems() {
+		for _, p := range r.problems(reserved) {
 			problems = append(problems, label+": "+p)
 		}
 	}
@@ -142,7 +153,7 @@ func (c *Config) lint() error {
 	return nil
 }
 
-func (r *Rule) problems() []string {
+func (r *Rule) problems(reserved List) []string {
 	var out []string
 	if len(r.Match.Model) == 0 && len(r.Match.Name) == 0 {
 		out = append(out, "match needs a model or a name")
@@ -158,7 +169,7 @@ func (r *Rule) problems() []string {
 	for _, key := range sortedKeys(r.Settings) {
 		value := r.Settings[key]
 		if slices.Contains(reserved, key) {
-			out = append(out, fmt.Sprintf("setting %s is live state, not a setting", key))
+			out = append(out, fmt.Sprintf("setting %s is reserved", key))
 		}
 		switch v := value.(type) {
 		case string, int, bool:

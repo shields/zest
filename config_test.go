@@ -49,6 +49,19 @@ rules:
 		r.Settings["level"] != 2.5 || r.Reporting[0].Change != nil || r.Reporting[0].Max != 300 {
 		t.Fatalf("%+v", r)
 	}
+	if !slices.Equal(c.reservedKeys(), defaultReserved) {
+		t.Fatalf("default reserved %v", c.reservedKeys())
+	}
+	for text, want := range map[string]List{
+		"reserved: []":              {},
+		"reserved: ledColorWhenOn":  {"ledColorWhenOn"},
+		"reserved: [state, effect]": {"state", "effect"},
+	} {
+		c := config(t, text+"\nrules: [{match: {model: m}, settings: {a: 1}}]")
+		if c.Reserved == nil || !slices.Equal(c.Reserved, want) {
+			t.Errorf("%s: %#v", text, c.Reserved)
+		}
+	}
 }
 
 func TestLoadErrors(t *testing.T) {
@@ -99,7 +112,15 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			"rules: [{match: {model: m}, settings: {state: 'ON'}}]",
-			"state is live state",
+			"setting state is reserved",
+		},
+		{
+			"{reserved: [ledColorWhenOn], rules: [{match: {model: m}, settings: {ledColorWhenOn: 1}}]}",
+			"setting ledColorWhenOn is reserved",
+		},
+		{
+			"{reserved: [state, ''], rules: [{match: {model: m}, settings: {a: 1}}]}",
+			"reserved: empty key",
 		},
 		{
 			"rules: [{match: {model: m}, settings: {a: .nan}}]",
