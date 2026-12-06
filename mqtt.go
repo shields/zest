@@ -77,7 +77,8 @@ func (t transport) Publish(ctx context.Context, topic string, data []byte, retai
 }
 
 // Conn names the broker and the credentials to use. Timeout bounds the wait for
-// the connection, 15 s if zero; the first failed attempt ends it.
+// the connection, 15 s if zero. A failed attempt is retried after a second, and
+// only the broker's refusal, such as bad credentials, ends the wait early.
 type Conn struct {
 	BrokerURL, Username, Password string
 	Timeout                       time.Duration
@@ -104,6 +105,7 @@ func (c Conn) clientConfig(ctx context.Context, incoming chan<- Packet) (autopah
 	cfg.ConnectPassword = []byte(c.Password)
 	cfg.ClientID = "zest-" + nonce()
 	cfg.OnConnectionDown = func() bool { return false }
+	cfg.ReconnectBackoff = autopaho.NewConstantBackoff(time.Second)
 	cfg.OnPublishReceived = []func(paho.PublishReceived) (bool, error){func(r paho.PublishReceived) (bool, error) {
 		p := r.Packet
 		select {
@@ -144,9 +146,13 @@ func connectWith(ctx context.Context, c Conn,
 	wait, stop := context.WithTimeout(ctx, cmp.Or(c.Timeout, 15*time.Second))
 	defer stop()
 	var failure atomic.Pointer[error]
+	// A network policy can refuse a new pod's connections until it has
+	// admitted the pod, so only the broker's own refusal ends the wait early.
 	cfg.OnConnectError = func(err error) {
 		failure.Store(&err)
-		stop()
+		if _, refused := errors.AsType[*autopaho.ConnackError](err); refused {
+			stop()
+		}
 	}
 	manager, err := connect(ctx, cfg)
 	if err != nil {
