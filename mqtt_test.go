@@ -15,6 +15,7 @@
 package zest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -23,10 +24,13 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 )
 
@@ -136,11 +140,10 @@ func TestConnectFailures(t *testing.T) {
 	if err := connectWith(ctx, Conn{BrokerURL: "mqtt://host"}, refuse, noop); !errors.Is(err, errDenied) {
 		t.Fatal(err)
 	}
-	closed := listen(t)
-	closed.Close()
+	refusing := newFakeBroker(t, hangUp)
 	guard, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	err := Dial(guard, Conn{BrokerURL: "mqtt://" + closed.Addr().String(), Timeout: time.Minute}, noop)
+	err := Dial(guard, Conn{BrokerURL: "mqtt://" + refusing.Addr().String(), Timeout: 1500 * time.Millisecond}, noop)
 	if err == nil || errors.Is(err, errSlow) || !strings.Contains(err.Error(), "connecting to mqtt://") {
 		t.Fatal(err)
 	}
@@ -237,29 +240,145 @@ func TestPublishEncodes(t *testing.T) {
 	s.publish(t.Context(), "t", map[string]any{"c": make(chan int)})
 }
 
+const hangUp = -1
+
+// fakeBroker answers each CONNECT with a CONNACK carrying reason, or closes the
+// connection while reason is hangUp. It keeps its port throughout, so no
+// parallel test can take the port between one behavior and the next.
+type fakeBroker struct {
+	net.Listener
+
+	reason atomic.Int32
+}
+
+func newFakeBroker(t *testing.T, reason int32) *fakeBroker {
+	t.Helper()
+	b := &fakeBroker{Listener: listen(t)}
+	b.reason.Store(reason)
+	t.Cleanup(func() { b.Close() })
+	go func() {
+		for {
+			conn, err := b.Accept()
+			if err != nil {
+				return
+			}
+			go serveConnack(conn, b.reason.Load())
+		}
+	}()
+	return b
+}
+
+func serveConnack(conn net.Conn, reason int32) {
+	defer conn.Close()
+	if reason == hangUp {
+		return
+	}
+	if _, err := packets.ReadPacket(conn); err != nil {
+		return
+	}
+	connack := &packets.Connack{ReasonCode: byte(reason), Properties: &packets.Properties{}}
+	if _, err := connack.WriteTo(conn); err != nil {
+		return
+	}
+	for {
+		if _, err := packets.ReadPacket(conn); err != nil {
+			return
+		}
+	}
+}
+
+// startBroker returns the port of a mosquitto that has logged that it is
+// running. Mosquitto logs that only once its listener is bound, so an exit
+// before it, such as for a port another test took first, is retried on a new
+// port.
+func startBroker(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	var failures []string
+	for range 3 {
+		l, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		l.Close()
+		cmd := exec.CommandContext(ctx, "mosquitto", "-p", port)
+		cmd.Stdout = io.Discard
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var log strings.Builder
+		lines := bufio.NewScanner(stderr)
+		running := false
+		for !running && lines.Scan() {
+			log.WriteString(lines.Text() + "\n")
+			running = strings.Contains(lines.Text(), " running")
+		}
+		drained := make(chan struct{})
+		go func() { io.Copy(io.Discard, stderr); close(drained) }()
+		stop := func() { cmd.Process.Kill(); <-drained; cmd.Wait() }
+		if running {
+			t.Cleanup(stop)
+			return port
+		}
+		stop()
+		failures = append(failures, log.String())
+	}
+	t.Fatalf("mosquitto did not start:\n%s", strings.Join(failures, "\n"))
+	return ""
+}
+
+func TestConnectRetries(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	broker := newFakeBroker(t, hangUp)
+	failed := make(chan struct{})
+	var once sync.Once
+	connect := func(ctx context.Context, cfg autopaho.ClientConfig) (*autopaho.ConnectionManager, error) {
+		next := cfg.OnConnectError
+		cfg.OnConnectError = func(err error) {
+			next(err)
+			once.Do(func() { close(failed) })
+		}
+		return autopaho.NewConnection(ctx, cfg)
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- connectWith(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: 10 * time.Second},
+			connect, noop)
+	}()
+	select {
+	case <-failed:
+	case err := <-result:
+		t.Fatal("connected without a failure first", err)
+	}
+	broker.reason.Store(int32(packets.ConnackSuccess))
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectRefusedByBroker(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	broker := newFakeBroker(t, int32(packets.ConnackNotAuthorized))
+	start := time.Now()
+	err := Dial(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: time.Minute}, noop)
+	if _, refused := errors.AsType[*autopaho.ConnackError](err); !refused || time.Since(start) > 10*time.Second {
+		t.Fatal(time.Since(start), err)
+	}
+}
+
 func TestBroker(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	l := listen(t)
-	_, port, _ := net.SplitHostPort(l.Addr().String())
-	l.Close()
-	cmd := exec.CommandContext(ctx, "mosquitto", "-p", port)
-	cmd.Stdout = io.Discard
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("broker startup timeout")
-		}
-	}
+	port := startBroker(ctx, t)
 	publish := func(topic, data string) {
 		t.Helper()
 		pub := exec.CommandContext(ctx, "mosquitto_pub", "-h", "127.0.0.1", "-p", port,
