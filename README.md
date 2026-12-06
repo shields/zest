@@ -104,8 +104,9 @@ its inventory and device states behind, so a stopped one would otherwise show
 stale values and ignore every write.
 
 `apply` prints the values that differ and asks for confirmation, or takes
-`-yes`. It refuses while any device has a firmware update in progress or queued,
-as far as the device states it can read show. It writes one value at a time,
+`-yes`. It writes nothing to a device with a firmware update in progress or
+queued, as far as the device states it can read show, and reports those values
+as not written. It writes one value at a time,
 `-pace` apart (2 s by default), and before each write plans again, so a value
 that changed meanwhile is skipped and a device that left the inventory is
 reported. A setting goes to `zigbee2mqtt/<ieee address>/set` alone, since

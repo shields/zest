@@ -246,7 +246,8 @@ func (s *Session) stateLocked(name string) (map[string]any, error) {
 }
 
 // busy names devices with a firmware update in progress or queued, which a
-// write could disturb.
+// write to the device could disturb. Writes to other devices go ahead, as
+// commands from a home controller do during a transfer.
 func (v view) busy() []string {
 	var out []string
 	for _, d := range v.devices {

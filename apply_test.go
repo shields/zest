@@ -402,7 +402,7 @@ func TestApplyBetweenSteps(t *testing.T) {
 		}, "2/2 hall/second rampRate: not written: no longer planned\n", nil},
 		{"busy", func(s *Session) {
 			s.handle(Packet{root + "hall/second", []byte(`{"update": {"state": "updating"}}`), true})
-		}, "", errBusy},
+		}, "2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n", nil},
 		{"unplannable", func(s *Session) {
 			s.handle(Packet{devicesTopic, []byte("[]"), true})
 		}, "", ErrPlan},
@@ -425,6 +425,27 @@ func TestApplyBetweenSteps(t *testing.T) {
 	}
 }
 
+func TestApplyBusy(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	z.states["hall/second"]["update"] = map[string]any{"state": "scheduled"}
+	s := openSession(t, z)
+	o, out := options(t, "rules: [{match: {model: DIM-1}, settings: {rampRate: 30}}]")
+	clean, err := Apply(t.Context(), s, o)
+	for _, want := range []string{
+		"note: hall/second has a firmware update in progress or queued, so nothing is written to it\n",
+		"1/2 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n",
+		"2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	if err != nil || clean {
+		t.Fatal(clean, err, out)
+	}
+}
+
 func TestApplyFailures(t *testing.T) {
 	t.Parallel()
 	const one = "rules: [{match: {name: hall/dimmer}, settings: {rampRate: 20}}]"
@@ -441,7 +462,6 @@ func TestApplyFailures(t *testing.T) {
 		{"report refused", report, func(z *fakeZ2M) { z.failOn = "configure" }},
 		{"report breaks", report, func(z *fakeZ2M) { z.report = "break" }},
 		{"plan fails", "rules: [{match: {name: nowhere}, settings: {a: 1}}]", func(*fakeZ2M) {}},
-		{"busy", one, func(z *fakeZ2M) { z.states["hall/second"]["update"] = map[string]any{"state": "scheduled"} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
