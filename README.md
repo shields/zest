@@ -166,8 +166,8 @@ group, or to an endpoint of another device. A rule needs at least one of
 - `clusters` are ZCL cluster names, at least one and none twice. Each must be in
   the source endpoint's `input` or `output` list. Zest sends the one request
   `bridge/request/device/bind` per source endpoint and target, with the clusters
-  that Zigbee2MQTT has not recorded, and confirms them from the inventory it
-  republishes.
+  that Zigbee2MQTT has not recorded (every declared cluster with `-resend`), and
+  confirms them from the inventory it republishes.
 - For a device target, Zigbee2MQTT binds a cluster only when it is an input of
   one endpoint and an output of the other, in either direction, and a cluster
   that is neither is not attempted. A cluster that fails that rule is `blocked`.
@@ -182,7 +182,8 @@ group, or to an endpoint of another device. A rule needs at least one of
   source without the endpoint, a cluster the source lacks, or a target that is
   the coordinator is an error, but only for a device that `-device` selects.
 - Zest compares Zigbee2MQTT's record of the bindings, not the device's binding
-  table, so a device that was reset in place still shows `ok`. A partial binding
+  table, so a device that was reset in place still shows `ok` until
+  `zest apply -resend` sends its bindings again. A partial binding
   is `missing`. Zigbee2MQTT answers `ok` when only some clusters bound, so zest
   counts a write as done only if every cluster it sent was bound.
 - Binding a cluster makes Zigbee2MQTT set up reporting for it on the target, or
@@ -274,6 +275,19 @@ bound to it.
 A Zigbee2MQTT Reconfigure, a re-pair, a firmware update (after which Zigbee2MQTT
 interviews and configures the device again) or a new converter version resets
 reporting to the converter's defaults; `zest apply` restores it.
+
+A device that is factory-reset, or re-paired without being removed from
+Zigbee2MQTT first, loses its settings, reporting, group membership and
+bindings, but Zigbee2MQTT keeps its record of the last three and the state it
+last published, so they can all still show `ok`. `apply -resend -device NAME`
+writes the `ok` rows of the matching devices too, since Zigbee2MQTT sends each
+of these requests to the device whatever its record says, and sends a bind with
+every cluster the file declares for it. Since the inventory already shows these
+rows, a reporting, member or bind write counts as confirmed on Zigbee2MQTT's
+answer alone. It skips a bind whose target is `blocked`. For a device that was
+the target of bindings, name their source devices as well. `-resend` requires
+`-device`, since a battery-powered remote answers only while awake, and the
+scheduled run does not pass it. `check` does not take it.
 
 The exit status is 0 when everything matches or every write was confirmed, 1
 when something differs, a write was not confirmed or confirmation was declined,

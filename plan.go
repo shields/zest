@@ -195,6 +195,14 @@ func (it *Item) kind() kind {
 	}
 }
 
+// done says whether the item needs no write. With resend, an ok item is
+// written again, since zest compares it with what Zigbee2MQTT recorded or last
+// published, which a device reset in place leaves behind; a bind to a blocked
+// target is not, as it would only fail.
+func (it *Item) done(resend bool) bool {
+	return it.Status == StatusOK && (!resend || it.Bind != nil && it.Bind.Blocked != "")
+}
+
 // Resolve matches rules to devices and validates every desired value against
 // what the device exposes. Devices a pattern matched but that cannot be
 // configured are skipped with a note; naming one explicitly is an error. A
