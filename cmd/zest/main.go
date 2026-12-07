@@ -36,10 +36,11 @@ import (
 )
 
 const usage = `usage: zest check [-f FILE] [-device PATTERN]
-       zest apply [-f FILE] [-device PATTERN] [-yes] [-pace DURATION]`
+       zest apply [-f FILE] [-device PATTERN] [-yes] [-pace DURATION] [-resend]`
 
 var (
 	errNoFile     = errors.New("no settings file: pass -f or set ZEST_FILE")
+	errResendAll  = errors.New("-resend needs -device")
 	errNoPassword = errors.New("MQTT_PASSWORD_FILE is not set")
 	errNoURL      = errors.New("MQTT_URL is not set")
 )
@@ -69,10 +70,12 @@ func run(ctx context.Context, args []string, env environment) int {
 	device := flags.String("device", "", "only devices whose friendly name matches this pattern")
 	yes := new(bool)
 	pace := new(time.Duration)
+	resend := new(bool)
 	if args[0] == "apply" {
 		act = zest.Apply
 		yes = flags.Bool("yes", false, "apply without asking")
 		pace = flags.Duration("pace", 2*time.Second, "pause between writes")
+		resend = flags.Bool("resend", false, "write again what is ok, for a device reset in place")
 	}
 	switch err := flags.Parse(args[1:]); {
 	case errors.Is(err, flag.ErrHelp):
@@ -84,7 +87,13 @@ func run(ctx context.Context, args []string, env environment) int {
 		logger.Print(usage)
 		return 2
 	}
-	o := &zest.Options{Device: *device, Yes: *yes, Pace: *pace, Out: env.stdout, Timeouts: zest.DefaultTimeouts}
+	if *resend && *device == "" {
+		logger.Print("zest: ", errResendAll)
+		return 2
+	}
+	o := &zest.Options{
+		Device: *device, Yes: *yes, Pace: *pace, Resend: *resend, Out: env.stdout, Timeouts: zest.DefaultTimeouts,
+	}
 	if env.interactive {
 		o.Prompt = env.stdin
 	}

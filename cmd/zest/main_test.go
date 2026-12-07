@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,14 +27,19 @@ import (
 	"msrl.dev/zest"
 )
 
-const devices = `[{"friendly_name": "hall/dimmer", "ieee_address": "0x01", "type": "Router",
+const devices = `[{"friendly_name": "Coordinator", "ieee_address": "0x00", "type": "Coordinator",
+	"supported": true, "interview_state": "SUCCESSFUL", "definition": null, "endpoints": {}},
+	{"friendly_name": "hall/dimmer", "ieee_address": "0x01", "type": "Router",
 	"power_source": "Mains (single phase)", "supported": true, "interview_state": "SUCCESSFUL",
 	"definition": {"model": "DIM-1", "vendor": "Acme", "exposes": [
 		{"type": "numeric", "property": "rampRate", "access": 3, "value_min": 0, "value_max": 127}
-	]}, "endpoints": {}}]`
+	]}, "endpoints": {"1": {"clusters": {"input": ["genOnOff"], "output": []},
+		"bindings": [{"cluster": "genOnOff", "target": {"type": "endpoint", "ieee_address": "0x00", "endpoint": 1}}],
+		"configured_reportings": [{"cluster": "genOnOff", "attribute": "onOff",
+			"minimum_report_interval": 0, "maximum_report_interval": 3600}]}}}]`
 
-// fakeBridge replays an inventory and one state, answers the fence, and echoes
-// every /set.
+// fakeBridge replays an inventory and one state, answers the fence, echoes
+// every /set, and answers every reporting request ok.
 type fakeBridge struct {
 	in      chan zest.Packet
 	state   string
@@ -58,6 +64,18 @@ func (f *fakeBridge) Publish(_ context.Context, topic string, data []byte, _ boo
 		f.in <- zest.Packet{Topic: topic, Payload: data}
 	case strings.HasSuffix(topic, "/set"):
 		f.in <- zest.Packet{Topic: "zigbee2mqtt/hall/dimmer", Payload: data, Retain: true}
+	case topic == "zigbee2mqtt/bridge/request/device/reporting/configure":
+		var req struct {
+			Transaction string `json:"transaction"`
+		}
+		if err := json.Unmarshal(data, &req); err != nil {
+			return err
+		}
+		answer, err := json.Marshal(map[string]string{"status": "ok", "transaction": req.Transaction})
+		if err != nil {
+			return err
+		}
+		f.in <- zest.Packet{Topic: "zigbee2mqtt/bridge/response/device/reporting/configure", Payload: answer}
 	default:
 	}
 	return nil
@@ -85,6 +103,8 @@ func TestRun(t *testing.T) {
 	}
 	settings := file("settings.yaml", "rules: [{match: {model: DIM-1}, settings: {rampRate: 10}}]")
 	invalid := file("invalid.yaml", "rules: []")
+	reporting := file("reporting.yaml", "rules: [{match: {model: DIM-1}, settings: {rampRate: 10}, "+
+		"reporting: [{endpoint: 1, cluster: genOnOff, attribute: onOff, min: 0, max: 3600}]}]")
 	secret := file("password", "secret\n")
 	for _, tc := range []struct {
 		name        string
@@ -103,6 +123,10 @@ func TestRun(t *testing.T) {
 		{name: "unknown command", args: []string{"lint"}, code: 2, stderr: "usage"},
 		{name: "help", args: []string{"apply", "-h"}, code: 0, stderr: "-pace duration"},
 		{name: "bad flag", args: []string{"check", "-yes"}, code: 2, stderr: "flag provided but not defined: -yes"},
+		{
+			name: "check cannot resend", args: []string{"check", "-resend"}, code: 2,
+			stderr: "flag provided but not defined: -resend",
+		},
 		{name: "extra argument", args: []string{"check", "extra"}, code: 2, stderr: "usage"},
 		{name: "no file", args: []string{"check"}, code: 2, stderr: "zest: no settings file"},
 		{name: "missing file", args: []string{"check", "-f", filepath.Join(dir, "absent")}, code: 2, stderr: "absent"},
@@ -161,6 +185,20 @@ func TestRun(t *testing.T) {
 			name: "no state", args: []string{"apply", "-yes"}, state: `{}`,
 			env:  map[string]string{"ZEST_FILE": settings, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
 			code: 1, stdout: "Nothing can be written now.",
+		},
+		{
+			name: "resend", args: []string{"apply", "-yes", "-resend", "-device", "hall/*"}, state: `{"rampRate": 10}`,
+			env:  map[string]string{"ZEST_FILE": reporting, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
+			code: 0, stdout: "2/2 hall/dimmer reporting 1/genOnOff.onOff: confirmed",
+		},
+		{
+			name: "resend everything", args: []string{"apply", "-yes", "-resend"}, code: 2,
+			stderr: "zest: -resend needs -device",
+		},
+		{
+			name: "no resend", args: []string{"apply", "-yes"}, state: `{"rampRate": 10}`,
+			env:  map[string]string{"ZEST_FILE": reporting, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
+			code: 0, stdout: "Nothing to change.",
 		},
 		{
 			name: "yes", args: []string{"apply", "-yes"}, state: `{"rampRate": 5}`,

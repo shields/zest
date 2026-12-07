@@ -41,6 +41,7 @@ type Options struct {
 	Device   string
 	Yes      bool
 	Pace     time.Duration
+	Resend   bool
 	Prompt   io.Reader
 	Out      io.Writer
 	Timeouts Timeouts
@@ -119,8 +120,8 @@ func (p *printer) table(items []Item) {
 	}
 }
 
-func pending(items []Item) []Item {
-	return slices.DeleteFunc(slices.Clone(items), func(it Item) bool { return it.Status == StatusOK })
+func pending(items []Item, resend bool) []Item {
+	return slices.DeleteFunc(slices.Clone(items), func(it Item) bool { return it.done(resend) })
 }
 
 // Check prints every desired value against Zigbee2MQTT's cache and reports
@@ -134,7 +135,7 @@ func Check(s *Session, o *Options) (bool, error) {
 	}
 	out.table(p.items)
 	out.recorded(p.items)
-	return len(pending(p.items)) == 0, out.err
+	return len(pending(p.items, false)) == 0, out.err
 }
 
 // recorded says which of the items are compared with Zigbee2MQTT's record
@@ -189,13 +190,16 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 	if err != nil {
 		return false, err
 	}
-	todo := pending(p.items)
+	todo := pending(p.items, o.Resend)
 	if len(todo) == 0 {
 		out.printf("Nothing to change.\n")
 		return true, nil
 	}
 	out.table(todo)
 	writes := p.writable(todo, out)
+	if n := len(slices.DeleteFunc(slices.Clone(writes), func(it Item) bool { return it.Status != StatusOK })); n > 0 {
+		out.printf("note: -resend writes %d that are ok again\n", n)
+	}
 	if out.failed() {
 		return false, nil
 	}
@@ -217,7 +221,7 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 		if err != nil {
 			return false, err
 		}
-		if !slices.EqualFunc(writes, again.writable(pending(again.items), &printer{w: io.Discard}), sameChange) {
+		if !slices.EqualFunc(writes, again.writable(pending(again.items, o.Resend), &printer{w: io.Discard}), sameChange) {
 			return false, errChanged
 		}
 	}
@@ -360,7 +364,7 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 	switch {
 	case it.Status == StatusBlocked:
 		return outcome{"not written: " + it.Actual, false}, nil
-	case it.Status == StatusOK:
+	case it.done(o.Resend):
 		return outcome{"already ok", true}, nil
 	case it.Status == StatusUnreadable:
 		return outcome{"not written: no state from the device", false}, nil
@@ -522,14 +526,19 @@ func (s *Session) join(ctx context.Context, o *Options, it Item) (outcome, error
 	return outcome{confirmed, true}, nil
 }
 
-// bind binds the clusters Zigbee2MQTT has not recorded, then confirms them from
-// the inventory, which it republishes after the answer. Zigbee2MQTT answers
-// ok when only some clusters bound, naming the others as failed, and leaves a
-// cluster it did not attempt out of both lists, so the answer counts as a
-// success only if every cluster sent is in clusters.
+// bind binds the clusters Zigbee2MQTT has not recorded, or with resend every
+// declared cluster, then confirms them from the inventory, which it
+// republishes after the answer. Zigbee2MQTT answers ok when only some clusters
+// bound, naming the others as failed, and leaves a cluster it did not attempt
+// out of both lists, so the answer counts as a success only if every cluster
+// sent is in clusters.
 func (s *Session) bind(ctx context.Context, o *Options, it Item) (outcome, error) {
 	b := it.Bind
-	body := map[string]any{"from": it.Address, "from_endpoint": b.Endpoint, "clusters": it.Unbound}
+	clusters := it.Unbound
+	if o.Resend {
+		clusters = b.Clusters
+	}
+	body := map[string]any{"from": it.Address, "from_endpoint": b.Endpoint, "clusters": clusters}
 	if b.Group != "" {
 		body["to"] = b.GroupID
 	} else {
@@ -549,7 +558,7 @@ func (s *Session) bind(ctx context.Context, o *Options, it Item) (outcome, error
 		}
 		return outcome{"failed: " + strings.Join(names, ", ") + " failed", false}, nil
 	}
-	left := slices.DeleteFunc(slices.Clone(it.Unbound), func(c string) bool {
+	left := slices.DeleteFunc(slices.Clone(clusters), func(c string) bool {
 		return slices.Contains(answer.Clusters, c)
 	})
 	if len(left) > 0 {
