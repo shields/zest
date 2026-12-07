@@ -78,7 +78,10 @@ func TestLoadGroups(t *testing.T) {
 		{"groups: [{name: a, members: [{name: x}]}]", "group 1 (a): member x: endpoint must be 1 to 240"},
 		{"groups: [{name: a, members: [{name: [x, y], endpoint: 241}]}]", "member x, y: endpoint must be 1 to 240"},
 		{"groups: [{name: a, members: [{name: x, endpoint: 1, extra: 2}]}]", "field extra not found"},
-		{"{groups: [{name: ''}], rules: [{match: {model: m}}]}", "rule 1: no settings or reporting\n  group 1: empty name"},
+		{
+			"{groups: [{name: ''}], rules: [{match: {model: m}}]}",
+			"rule 1: no settings, reporting or binds\n  group 1: empty name",
+		},
 	} {
 		_, err := Load(strings.NewReader(tc.text))
 		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), tc.want) {

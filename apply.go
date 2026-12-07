@@ -16,6 +16,7 @@ package zest
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -143,15 +144,17 @@ func (p *printer) recorded(items []Item) {
 	for _, k := range []struct {
 		name string
 		kind kind
-	}{{"reporting", kindReporting}, {"group membership", kindMember}} {
+	}{{"reporting", kindReporting}, {"group membership", kindMember}, {"bindings", kindBind}} {
 		if slices.ContainsFunc(items, func(it Item) bool { return it.kind() == k.kind }) {
 			names = append(names, k.name)
 		}
 	}
-	switch len(names) {
-	case 0:
-	case 1:
+	switch {
+	case len(names) == 0:
+	case len(names) == 1 && names[0] != "bindings":
 		p.printf("%s is compared with Zigbee2MQTT's record of it, not read from the devices.\n", capitalize(names[0]))
+	case len(names) == 1:
+		p.printf("%s are compared with Zigbee2MQTT's record of them, not read from the devices.\n", capitalize(names[0]))
 	default:
 		p.printf("%s are compared with Zigbee2MQTT's record of them, not read from the devices.\n",
 			capitalize(strings.Join(names[:len(names)-1], ", ")+" and "+names[len(names)-1]))
@@ -162,6 +165,8 @@ func capitalize(s string) string {
 	r, n := utf8.DecodeRuneInString(s)
 	return string(unicode.ToUpper(r)) + s[n:]
 }
+
+const confirmed = "confirmed"
 
 type outcome struct {
 	text string
@@ -282,7 +287,9 @@ func (p planned) writable(todo []Item, out *printer) []Item {
 	for _, note := range slices.Sorted(maps.Keys(notes)) {
 		out.printf("note: %s\n", note)
 	}
-	return slices.DeleteFunc(writes, func(it Item) bool { name, _ := skip(it); return name != "" })
+	writes = slices.DeleteFunc(writes, func(it Item) bool { name, _ := skip(it); return name != "" })
+	slices.SortStableFunc(writes, func(a, b Item) int { return cmp.Compare(a.kind(), b.kind()) })
+	return writes
 }
 
 type answer struct {
@@ -320,7 +327,8 @@ func confirm(ctx context.Context, o *Options, out *printer, n int) (bool, error)
 
 func sameChange(a, b Item) bool {
 	return a.Address == b.Address && a.Key == b.Key && a.Desired == b.Desired && a.Actual == b.Actual &&
-		a.Status == b.Status
+		a.Status == b.Status &&
+		a.Target == b.Target
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -366,6 +374,8 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 		return s.report(ctx, o, it)
 	case kindMember:
 		return s.join(ctx, o, it)
+	case kindBind:
+		return s.bind(ctx, o, it)
 	default:
 		return outcome{"not written: zest reports this and removes nothing", false}, nil
 	}
@@ -487,7 +497,7 @@ func (s *Session) report(ctx context.Context, o *Options, it Item) (outcome, err
 	if err != nil || !ok {
 		return outcome{"unconfirmed: " + devicesTopic + " does not show it", false}, err
 	}
-	return outcome{"confirmed", true}, nil
+	return outcome{confirmed, true}, nil
 }
 
 // join adds a device endpoint to a group. Zigbee2MQTT answers before it
@@ -509,5 +519,48 @@ func (s *Session) join(ctx context.Context, o *Options, it Item) (outcome, error
 	if err != nil || !ok {
 		return outcome{"unconfirmed: " + groupsTopic + " does not show it", false}, err
 	}
-	return outcome{"confirmed", true}, nil
+	return outcome{confirmed, true}, nil
+}
+
+// bind binds the clusters Zigbee2MQTT has not recorded, then confirms them from
+// the inventory, which it republishes after the answer. Zigbee2MQTT answers
+// ok when only some clusters bound, naming the others as failed, and leaves a
+// cluster it did not attempt out of both lists, so the answer counts as a
+// success only if every cluster sent is in clusters.
+func (s *Session) bind(ctx context.Context, o *Options, it Item) (outcome, error) {
+	b := it.Bind
+	body := map[string]any{"from": it.Address, "from_endpoint": b.Endpoint, "clusters": it.Unbound}
+	if b.Group != "" {
+		body["to"] = b.GroupID
+	} else {
+		body["to"], body["to_endpoint"] = b.TargetAddress, b.TargetEndpoint
+	}
+	answer, ok, err := s.ask(ctx, bindTopic, body, o.Timeouts.Bind)
+	if err != nil {
+		return outcome{}, err
+	}
+	if failed, bad := answer.failure(ok); bad {
+		return failed, nil
+	}
+	if len(answer.Failed) > 0 {
+		names := make([]string, len(answer.Failed))
+		for i, f := range answer.Failed {
+			names[i] = format(f)
+		}
+		return outcome{"failed: " + strings.Join(names, ", ") + " failed", false}, nil
+	}
+	left := slices.DeleteFunc(slices.Clone(it.Unbound), func(c string) bool {
+		return slices.Contains(answer.Clusters, c)
+	})
+	if len(left) > 0 {
+		return outcome{"failed: Zigbee2MQTT did not bind " + strings.Join(left, ", "), false}, nil
+	}
+	ok, err = s.await(ctx, o.Timeouts.Inventory, func() bool {
+		i := slices.IndexFunc(s.devices, func(d Device) bool { return d.Address == it.Address })
+		return i >= 0 && s.devices[i].compareBind(b).Status == StatusOK
+	})
+	if err != nil || !ok {
+		return outcome{"unconfirmed: " + devicesTopic + " does not show it", false}, err
+	}
+	return outcome{confirmed, true}, nil
 }

@@ -40,13 +40,15 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 publish bridge/state '{"state":"online"}'
-publish bridge/devices '[{"friendly_name":"hall/dimmer","ieee_address":"0x01","type":"Router","power_source":"Mains (single phase)","supported":true,"interview_state":"SUCCESSFUL","definition":{"vendor":"Example","model":"DIM-1","exposes":[{"type":"numeric","property":"rampRate","access":7,"value_min":0,"value_max":127}]},"endpoints":{}}]'
+publish bridge/devices '[{"friendly_name":"Coordinator","ieee_address":"0x00","type":"Coordinator","supported":true,"interview_state":"SUCCESSFUL","definition":null,"endpoints":{}},{"friendly_name":"hall/dimmer","ieee_address":"0x01","type":"Router","power_source":"Mains (single phase)","supported":true,"interview_state":"SUCCESSFUL","definition":{"vendor":"Example","model":"DIM-1","exposes":[{"type":"numeric","property":"rampRate","access":7,"value_min":0,"value_max":127}]},"endpoints":{}},{"friendly_name":"hall/remote","ieee_address":"0x02","type":"EndDevice","power_source":"Battery","supported":true,"interview_state":"SUCCESSFUL","definition":{"vendor":"Example","model":"REMOTE","exposes":[]},"endpoints":{"1":{"clusters":{"input":["genBasic"],"output":["genOnOff","genLevelCtrl","genScenes"]},"bindings":[{"cluster":"genOnOff","target":{"type":"endpoint","ieee_address":"0x00","endpoint":1}},{"cluster":"genOnOff","target":{"type":"group","id":1}},{"cluster":"genScenes","target":{"type":"group","id":1}}],"configured_reportings":[]}}}]'
+publish bridge/groups '[{"id":1,"friendly_name":"hall/lights","description":"","scenes":[],"members":[]}]'
 publish hall/dimmer '{"rampRate":10}'
 printf 'right\n' >"$dir/password"
 printf 'wrong\n' >"$dir/wrong"
 password=password
 printf 'rules: [{match: {model: DIM-1}, settings: {rampRate: 10}}]\n' >"$dir/ok.yaml"
 printf 'rules: [{match: {model: DIM-1}, settings: {rampRate: 20}}]\n' >"$dir/drift.yaml"
+printf 'rules: [{match: {name: hall/remote}, binds: [{endpoint: 1, to: {group: hall/lights}, clusters: [genOnOff, genLevelCtrl]}]}]\n' >"$dir/binds.yaml"
 chmod a+rx "$dir"
 chmod a+r "$dir"/*
 zest() {
@@ -60,6 +62,11 @@ printf '%s\n' "$output" | grep -qx 'Nothing to change.'
 status=0
 zest check -f /config/drift.yaml >/dev/null || status=$?
 test "$status" = 1
+status=0
+output=$(zest check -f /config/binds.yaml) || status=$?
+test "$status" = 1
+printf '%s\n' "$output" | grep -Eq 'bind 1 to group hall/lights +genLevelCtrl, genOnOff +genOnOff +missing'
+printf '%s\n' "$output" | grep -Eq 'bind 1 to group hall/lights +- +genScenes +extra'
 status=0
 start=$(date +%s)
 output=$(password=wrong zest check -f /config/ok.yaml 2>&1) || status=$?
