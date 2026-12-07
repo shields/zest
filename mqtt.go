@@ -24,11 +24,13 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 )
 
@@ -37,6 +39,14 @@ var (
 	errURL  = errors.New("broker must be an mqtt or tls URL without embedded credentials")
 	errSlow = errors.New("timed out")
 )
+
+// transient lists the CONNACK reasons that a later attempt can overcome. The
+// broker gives no reason for the first two, so they are retried until the
+// timeout rather than taken as final.
+var transient = []byte{
+	packets.ConnackUnspecifiedError, packets.ConnackImplementationSpecificError, packets.ConnackServerUnavailable,
+	packets.ConnackServerBusy, packets.ConnackQuotaExceeded, packets.ConnackConnectionRateExceeded,
+}
 
 // Packet is a message received from the broker.
 type Packet struct {
@@ -77,8 +87,10 @@ func (t transport) Publish(ctx context.Context, topic string, data []byte, retai
 }
 
 // Conn names the broker and the credentials to use. Timeout bounds the wait for
-// the connection, 15 s if zero. A failed attempt is retried after a second, and
-// only the broker's refusal, such as bad credentials, ends the wait early.
+// the connection, 15 s if zero. A failed attempt is retried after a random
+// delay whose limit grows from 1 s to 4 s. A refusal by the broker ends the
+// wait early, such as for bad credentials, unless it is one a later attempt can
+// overcome, such as a busy server.
 type Conn struct {
 	BrokerURL, Username, Password string
 	Timeout                       time.Duration
@@ -105,7 +117,7 @@ func (c Conn) clientConfig(ctx context.Context, incoming chan<- Packet) (autopah
 	cfg.ConnectPassword = []byte(c.Password)
 	cfg.ClientID = "zest-" + nonce()
 	cfg.OnConnectionDown = func() bool { return false }
-	cfg.ReconnectBackoff = autopaho.NewConstantBackoff(time.Second)
+	cfg.ReconnectBackoff = autopaho.NewExponentialBackoff(250*time.Millisecond, 4*time.Second, time.Second, 2)
 	cfg.OnPublishReceived = []func(paho.PublishReceived) (bool, error){func(r paho.PublishReceived) (bool, error) {
 		p := r.Packet
 		select {
@@ -147,10 +159,11 @@ func connectWith(ctx context.Context, c Conn,
 	defer stop()
 	var failure atomic.Pointer[error]
 	// A network policy can refuse a new pod's connections until it has
-	// admitted the pod, so only the broker's own refusal ends the wait early.
+	// admitted the pod, so only a refusal by the broker that a later attempt
+	// cannot overcome ends the wait early.
 	cfg.OnConnectError = func(err error) {
 		failure.Store(&err)
-		if _, refused := errors.AsType[*autopaho.ConnackError](err); refused {
+		if final(err) {
 			stop()
 		}
 	}
@@ -170,6 +183,14 @@ func connectWith(ctx context.Context, c Conn,
 		return fmt.Errorf("connecting to %s: %w", c.BrokerURL, cause)
 	}
 	return runWhileUp(ctx, transport{manager}, incoming, manager.Done(), fn)
+}
+
+func final(err error) bool {
+	refusal, refused := errors.AsType[*autopaho.ConnackError](err)
+	// paho reports a session it could not set up after a successful CONNACK
+	// as a ConnackError with reason 0, which is no refusal by the broker.
+	return refused && refusal.ReasonCode >= packets.ConnackUnspecifiedError &&
+		!slices.Contains(transient, refusal.ReasonCode)
 }
 
 // runWhileUp ends fn's context when the connection drops, so a lost

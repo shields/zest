@@ -133,6 +133,11 @@ The exit status is 0 when everything matches or every write was confirmed, 1
 when something differs, a write was not confirmed or confirmation was declined,
 and 2 on an error.
 
+A failed connection is retried for 15 s, so a client that a network policy has
+not admitted yet still connects. A refusal by the broker, such as for a wrong
+password, ends the wait at once, unless it is one a later attempt can overcome,
+such as a busy server.
+
 | Environment variable | Default | Purpose                                                                                  |
 | -------------------- | ------- | ---------------------------------------------------------------------------------------- |
 | `MQTT_URL`           | none    | MQTT 5 broker, port 1883 unless given. `tls://` is TLS 1.3 with system roots, port 8883. |
