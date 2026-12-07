@@ -135,11 +135,13 @@ type outcome struct {
 }
 
 // Apply writes every value that differs, one at a time, and reports whether
-// each write was confirmed.
+// each write was confirmed. Values held back for a firmware update do not
+// count against it, since the next run writes them.
 func Apply(ctx context.Context, s *Session, o *Options) (bool, error) {
 	out := &printer{w: o.Out}
 	clean, err := s.apply(ctx, o, out)
-	return clean, errors.Join(err, out.err)
+	err = errors.Join(err, out.err)
+	return clean && err == nil, err
 }
 
 func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, error) {
@@ -158,9 +160,12 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 	if out.failed() {
 		return false, nil
 	}
+	// Only a value that cannot be read counts as failed here: the next run
+	// writes a device that is updating its firmware.
+	clean := !slices.ContainsFunc(todo, func(it Item) bool { return it.Status == StatusUnreadable })
 	if len(writes) == 0 {
 		out.printf("Nothing can be written now.\n")
-		return false, nil
+		return clean, nil
 	}
 	if !o.Yes {
 		yes, err := confirm(ctx, o, out, len(writes))
@@ -175,7 +180,6 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 			return false, errChanged
 		}
 	}
-	clean := len(writes) == len(todo)
 	for i, it := range writes {
 		if i > 0 {
 			if err := sleep(ctx, o.Pace); err != nil {
@@ -286,7 +290,7 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 	case it.Status == StatusUnreadable:
 		return outcome{"not written: no state from the device", false}, nil
 	case slices.Contains(p.view.busy(), it.Device):
-		return outcome{"not written: a firmware update is in progress or queued", false}, nil
+		return outcome{"not written: a firmware update is in progress or queued", true}, nil
 	case it.Setting != nil:
 		return s.set(ctx, o, it)
 	default:

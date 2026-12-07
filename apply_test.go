@@ -390,25 +390,26 @@ func TestApplyBetweenSteps(t *testing.T) {
 		hook  func(*Session)
 		want  string
 		fails error
+		clean bool
 	}{
 		{"already ok", func(s *Session) {
 			s.handle(Packet{root + "hall/second", []byte(`{"rampRate": 30}`), true})
-		}, "2/2 hall/second rampRate: already ok\n", nil},
+		}, "2/2 hall/second rampRate: already ok\n", nil, true},
 		{"removed", func(s *Session) {
 			s.handle(Packet{devicesTopic, []byte("[" + dimmer("hall/dimmer", "0x01", "") + "]"), true})
-		}, "2/2 hall/second rampRate: not written: no longer planned\n", nil},
+		}, "2/2 hall/second rampRate: not written: no longer planned\n", nil, false},
 		{"busy", func(s *Session) {
 			s.handle(Packet{root + "hall/second", []byte(`{"update": {"state": "updating"}}`), true})
-		}, "2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n", nil},
+		}, "2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n", nil, true},
 		{"unreadable", func(s *Session) {
 			s.handle(Packet{root + "hall/second", nil, true})
-		}, "2/2 hall/second rampRate: not written: no state from the device\n", nil},
+		}, "2/2 hall/second rampRate: not written: no state from the device\n", nil, false},
 		{"unplannable", func(s *Session) {
 			s.handle(Packet{devicesTopic, []byte("[]"), true})
-		}, "", ErrPlan},
+		}, "", ErrPlan, false},
 		{"offline", func(s *Session) {
 			s.handle(Packet{bridgeTopic, []byte(`{"state":"offline"}`), false})
-		}, "1/2 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n", errOffline},
+		}, "1/2 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n", errOffline, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -418,7 +419,8 @@ func TestApplyBetweenSteps(t *testing.T) {
 			z.beforeSet = func() { once.Do(func() { tc.hook(s) }) }
 			o, out := options(t, two)
 			clean, err := Apply(t.Context(), s, o)
-			if !errors.Is(err, tc.fails) || (tc.want != "" && !strings.Contains(out.String(), tc.want)) {
+			if clean != tc.clean || !errors.Is(err, tc.fails) ||
+				(tc.want != "" && !strings.Contains(out.String(), tc.want)) {
 				t.Fatal(clean, err, out)
 			}
 		})
@@ -435,7 +437,7 @@ func TestApplyBusy(t *testing.T) {
 	clean, err := Apply(t.Context(), s, o)
 	want := "note: hall/second has a firmware update in progress or queued, so nothing is written to it\n" +
 		"Apply 1 changes? [y/N] 1/1 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n"
-	if err != nil || clean || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "2/") {
+	if err != nil || !clean || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "2/") {
 		t.Fatal(clean, err, out)
 	}
 }
@@ -451,7 +453,7 @@ func TestApplyConfirmedWrites(t *testing.T) {
 		return "y\n", nil
 	})
 	clean, err := Apply(t.Context(), s, o)
-	if err != nil || clean || !strings.Contains(out.String(), "1/1 hall/dimmer rampRate: set") {
+	if err != nil || !clean || !strings.Contains(out.String(), "1/1 hall/dimmer rampRate: set") {
 		t.Fatal(clean, err, out)
 	}
 }
@@ -464,7 +466,7 @@ func TestApplyNothingWritable(t *testing.T) {
 	o, out := options(t, "rules: [{match: {name: hall/second}, settings: {rampRate: 30}}]")
 	o.Yes = false
 	clean, err := Apply(t.Context(), s, o)
-	if err != nil || clean || !strings.HasSuffix(out.String(), "so nothing is written to it\n"+
+	if err != nil || !clean || !strings.HasSuffix(out.String(), "so nothing is written to it\n"+
 		"Nothing can be written now.\n") {
 		t.Fatal(clean, err, out)
 	}
@@ -472,6 +474,21 @@ func TestApplyNothingWritable(t *testing.T) {
 	if clean, err = Apply(t.Context(), s, o); clean || !errors.Is(err, errDenied) ||
 		strings.Count(err.Error(), errDenied.Error()) != 1 {
 		t.Fatal(clean, err)
+	}
+}
+
+func TestApplyBusyAndUnreadable(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	delete(z.states, "hall/dimmer")
+	z.states["hall/second"]["update"] = map[string]any{"state": "updating"}
+	s := openSession(t, z)
+	o, out := options(t, "rules: [{match: {model: DIM-1}, settings: {rampRate: 30}}]")
+	clean, err := Apply(t.Context(), s, o)
+	if err != nil || clean || !strings.HasSuffix(out.String(), "note: hall/dimmer has no retained state, so its "+
+		"settings are not written\nnote: hall/second has a firmware update in progress or queued, so nothing is "+
+		"written to it\nNothing can be written now.\n") {
+		t.Fatal(clean, err, out)
 	}
 }
 

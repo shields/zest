@@ -54,7 +54,8 @@ type environment struct {
 }
 
 // run returns the exit status: 0 when everything matches or was applied, 1
-// when something differs or a write was not confirmed, and 2 on an error.
+// when something differs or a write was not confirmed, and 2 on an error. An
+// apply that held values back only for a firmware update returns 0.
 func run(ctx context.Context, args []string, env environment) int {
 	logger := log.New(env.stderr, "", 0)
 	if len(args) == 0 || (args[0] != "check" && args[0] != "apply") {

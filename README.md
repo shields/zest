@@ -131,7 +131,9 @@ reporting to the converter's defaults; `zest apply` restores it.
 
 The exit status is 0 when everything matches or every write was confirmed, 1
 when something differs, a write was not confirmed or confirmation was declined,
-and 2 on an error.
+and 2 on an error. Values held back for a firmware update leave `apply`'s status
+at 0, since the next run writes them; a setting held back for want of retained
+state makes it 1.
 
 A failed connection is retried for 15 s, so a client that a network policy has
 not admitted yet still connects. A refusal by the broker, such as for a wrong
