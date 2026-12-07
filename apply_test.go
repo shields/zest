@@ -364,9 +364,6 @@ func TestApplyOutcomes(t *testing.T) {
 			"not recorded", report, func(z *fakeZ2M) { z.report = "stale" },
 			func(t *Timeouts) *time.Duration { return &t.Inventory }, "unconfirmed: zigbee2mqtt/bridge/devices",
 		},
-		{"unreadable", "rules: [{match: {name: hall/dimmer}, settings: {lock: true}}]", func(z *fakeZ2M) {
-			delete(z.states, "hall/dimmer")
-		}, nil, "not written: no state from the device"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -403,6 +400,9 @@ func TestApplyBetweenSteps(t *testing.T) {
 		{"busy", func(s *Session) {
 			s.handle(Packet{root + "hall/second", []byte(`{"update": {"state": "updating"}}`), true})
 		}, "2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n", nil},
+		{"unreadable", func(s *Session) {
+			s.handle(Packet{root + "hall/second", nil, true})
+		}, "2/2 hall/second rampRate: not written: no state from the device\n", nil},
 		{"unplannable", func(s *Session) {
 			s.handle(Packet{devicesTopic, []byte("[]"), true})
 		}, "", ErrPlan},
@@ -431,17 +431,60 @@ func TestApplyBusy(t *testing.T) {
 	z.states["hall/second"]["update"] = map[string]any{"state": "scheduled"}
 	s := openSession(t, z)
 	o, out := options(t, "rules: [{match: {model: DIM-1}, settings: {rampRate: 30}}]")
+	o.Yes, o.Prompt = false, strings.NewReader("y\n")
 	clean, err := Apply(t.Context(), s, o)
-	for _, want := range []string{
-		"note: hall/second has a firmware update in progress or queued, so nothing is written to it\n",
-		"1/2 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n",
-		"2/2 hall/second rampRate: not written: a firmware update is in progress or queued\n",
-	} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("no %q", want)
-		}
+	want := "note: hall/second has a firmware update in progress or queued, so nothing is written to it\n" +
+		"Apply 1 changes? [y/N] 1/1 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 30\n"
+	if err != nil || clean || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "2/") {
+		t.Fatal(clean, err, out)
 	}
-	if err != nil || clean {
+}
+
+func TestApplyConfirmedWrites(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	z.states["hall/second"]["update"] = map[string]any{"state": "updating"}
+	s := openSession(t, z)
+	o, out := options(t, "rules: [{match: {model: DIM-1}, settings: {rampRate: 30}}]")
+	o.Yes, o.Prompt = false, promptFunc(func() (string, error) {
+		s.handle(Packet{root + "hall/second", []byte(`{"rampRate": 15, "update": {"state": "updating"}}`), true})
+		return "y\n", nil
+	})
+	clean, err := Apply(t.Context(), s, o)
+	if err != nil || clean || !strings.Contains(out.String(), "1/1 hall/dimmer rampRate: set") {
+		t.Fatal(clean, err, out)
+	}
+}
+
+func TestApplyNothingWritable(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	z.states["hall/second"]["update"] = map[string]any{"state": "updating"}
+	s := openSession(t, z)
+	o, out := options(t, "rules: [{match: {name: hall/second}, settings: {rampRate: 30}}]")
+	o.Yes = false
+	clean, err := Apply(t.Context(), s, o)
+	if err != nil || clean || !strings.HasSuffix(out.String(), "so nothing is written to it\n"+
+		"Nothing can be written now.\n") {
+		t.Fatal(clean, err, out)
+	}
+	o.Out = failOn("Nothing can be written")
+	if clean, err = Apply(t.Context(), s, o); clean || !errors.Is(err, errDenied) ||
+		strings.Count(err.Error(), errDenied.Error()) != 1 {
+		t.Fatal(clean, err)
+	}
+}
+
+func TestApplyUnreadable(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	delete(z.states, "hall/dimmer")
+	s := openSession(t, z)
+	o, out := options(t, `rules: [{match: {name: hall/dimmer}, settings: {lock: true}, reporting: [{endpoint: 1,
+  cluster: haElectricalMeasurement, attribute: activePower, min: 1, max: 65000, change: 10}]}]`)
+	clean, err := Apply(t.Context(), s, o)
+	if err != nil || clean || !strings.Contains(out.String(), "note: hall/dimmer has no retained state, so its "+
+		"settings are not written\n1/1 hall/dimmer reporting 1/haElectricalMeasurement.activePower: confirmed\n") {
 		t.Fatal(clean, err, out)
 	}
 }

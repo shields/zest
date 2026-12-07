@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -153,16 +154,16 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 		return true, nil
 	}
 	out.table(todo)
-	for _, name := range p.view.busy() {
-		if slices.ContainsFunc(todo, func(it Item) bool { return it.Device == name }) {
-			out.printf("note: %s has a firmware update in progress or queued, so nothing is written to it\n", name)
-		}
-	}
+	writes := p.writable(todo, out)
 	if out.failed() {
 		return false, nil
 	}
+	if len(writes) == 0 {
+		out.printf("Nothing can be written now.\n")
+		return false, nil
+	}
 	if !o.Yes {
-		yes, err := confirm(ctx, o, out, len(todo))
+		yes, err := confirm(ctx, o, out, len(writes))
 		if err != nil || !yes {
 			return false, err
 		}
@@ -170,12 +171,12 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 		if err != nil {
 			return false, err
 		}
-		if !slices.EqualFunc(todo, pending(again.items), sameChange) {
+		if !slices.EqualFunc(writes, again.writable(pending(again.items), &printer{w: io.Discard}), sameChange) {
 			return false, errChanged
 		}
 	}
-	clean := true
-	for i, it := range todo {
+	clean := len(writes) == len(todo)
+	for i, it := range writes {
 		if i > 0 {
 			if err := sleep(ctx, o.Pace); err != nil {
 				return false, err
@@ -186,12 +187,36 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 			return false, err
 		}
 		clean = clean && result.ok
-		out.printf("%d/%d %s %s: %s\n", i+1, len(todo), it.Device, it.Key, result.text)
+		out.printf("%d/%d %s %s: %s\n", i+1, len(writes), it.Device, it.Key, result.text)
 		if out.failed() {
 			return false, nil
 		}
 	}
 	return clean, nil
+}
+
+func (p planned) writable(todo []Item, out *printer) []Item {
+	busy := p.view.busy()
+	skip := func(it Item) string {
+		switch {
+		case slices.Contains(busy, it.Device):
+			return "has a firmware update in progress or queued, so nothing is written to it"
+		case it.Status == StatusUnreadable:
+			return "has no retained state, so its settings are not written"
+		default:
+			return ""
+		}
+	}
+	notes := map[string]string{}
+	for _, it := range todo {
+		if why := skip(it); why != "" {
+			notes[it.Device] = why
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(notes)) {
+		out.printf("note: %s %s\n", name, notes[name])
+	}
+	return slices.DeleteFunc(slices.Clone(todo), func(it Item) bool { return skip(it) != "" })
 }
 
 type answer struct {
