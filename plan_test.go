@@ -270,3 +270,141 @@ func TestLoneSurrogates(t *testing.T) {
 		t.Fatal(s.err, s.responses)
 	}
 }
+
+const hueEndpoints = `"endpoints": {"11": {"clusters": {"input": ["genLevelCtrl"]}, "configured_reportings": []}}`
+
+func unsupportedInventory(t *testing.T) []Device {
+	t.Helper()
+	d, err := ParseDevices([]byte(`[
+		{"friendly_name": "kitchen/luminaire", "ieee_address": "0x10", "type": "Router", "supported": false,
+			"interview_state": "SUCCESSFUL", "power_source": "Mains (single phase)",
+			"definition": {"source": "generated", "model": "929004320201", "vendor": "Philips",
+				"exposes": [{"type": "numeric", "property": "rampRate", "access": 7}]}, ` + hueEndpoints + `},
+		{"friendly_name": "kitchen/bare", "ieee_address": "0x11", "type": "Router", "supported": false,
+			"interview_state": "SUCCESSFUL", "power_source": "Mains (single phase)",
+			"definition": null, ` + hueEndpoints + `},
+		{"friendly_name": "kitchen/battery", "ieee_address": "0x12", "type": "EndDevice", "supported": false,
+			"interview_state": "SUCCESSFUL", "power_source": "Battery",
+			"definition": {"model": "929004320201", "exposes": []}, ` + hueEndpoints + `}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestResolveUnsupported(t *testing.T) {
+	t.Parallel()
+	const level = "reporting: [{endpoint: 11, cluster: genLevelCtrl, attribute: currentLevel, " +
+		"min: 1, max: 3600, change: 1}]"
+	for _, tc := range []struct {
+		name, rule, only string
+		targets          []string
+		reporting        int
+		notes            []string
+		problem          string
+	}{
+		{
+			name: "reporting by model", rule: "{match: {model: 929004320201}, " + level + "}",
+			targets: []string{"kitchen/luminaire"}, reporting: 1,
+			notes: []string{"rule 1: skipped kitchen/battery, which is battery powered"},
+		},
+		{
+			name:    "reporting by pattern reaches a device with no definition",
+			rule:    "{match: {name: 'kitchen/*'}, " + level + "}",
+			targets: []string{"kitchen/bare", "kitchen/luminaire"}, reporting: 1,
+			notes: []string{"rule 1: skipped kitchen/battery, which is battery powered"},
+		},
+		{
+			name: "reporting by exact name", rule: "{match: {name: kitchen/bare}, " + level + "}",
+			targets: []string{"kitchen/bare"}, reporting: 1,
+		},
+		{
+			name:    "settings skipped, reporting kept, by pattern",
+			rule:    "{match: {name: 'kitchen/l*'}, settings: {rampRate: 5}, " + level + "}",
+			targets: []string{"kitchen/luminaire"}, reporting: 1,
+			notes: []string{"rule 1: skipped settings of kitchen/luminaire, which is not supported by Zigbee2MQTT"},
+		},
+		{
+			name:    "settings with reporting on an exact name",
+			rule:    "{match: {name: kitchen/luminaire}, settings: {rampRate: 5}, " + level + "}",
+			problem: "rule 1: kitchen/luminaire is not supported by Zigbee2MQTT",
+		},
+		{
+			name: "settings only, by pattern", rule: "{match: {name: 'kitchen/l*'}, settings: {rampRate: 5}}",
+			notes:   []string{"rule 1: skipped kitchen/luminaire, which is not supported by Zigbee2MQTT"},
+			problem: "rule 1: matches no device",
+		},
+		{
+			name: "settings only, exact name", rule: "{match: {name: kitchen/bare}, settings: {rampRate: 5}}",
+			problem: "rule 1: kitchen/bare is not supported by Zigbee2MQTT",
+		},
+		{
+			name: "reporting the device lacks", rule: "{match: {name: kitchen/bare}, reporting: " +
+				"[{endpoint: 1, cluster: genLevelCtrl, attribute: currentLevel, min: 1, max: 3600}]}",
+			problem: "rule 1: kitchen/bare: has no endpoint 1",
+		},
+		{
+			name: "an empty model matches no device without a definition", rule: "{match: {model: ''}, " + level + "}",
+			problem: "rule 1: matches no device",
+		},
+		{
+			name: "-device narrows the targets", rule: "{match: {name: 'kitchen/*'}, " + level + "}", only: "kitchen/bare",
+			targets: []string{"kitchen/bare"}, reporting: 1,
+			notes: []string{"rule 1: skipped kitchen/battery, which is battery powered"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			targets, notes, err := Resolve(config(t, "rules: ["+tc.rule+"]"), unsupportedInventory(t), tc.only)
+			if tc.problem != "" {
+				if !errors.Is(err, ErrPlan) || !strings.Contains(err.Error(), tc.problem) {
+					t.Fatalf("%v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(notes, tc.notes) {
+				t.Fatalf("notes %q", notes)
+			}
+			if tc.problem != "" {
+				return
+			}
+			names := make([]string, 0, len(targets))
+			for _, target := range targets {
+				names = append(names, target.Device.Name)
+				if len(target.Settings) != 0 || len(target.Reporting) != tc.reporting {
+					t.Fatalf("%+v", target)
+				}
+			}
+			if !slices.Equal(names, tc.targets) {
+				t.Fatalf("targets %q", names)
+			}
+		})
+	}
+}
+
+func TestResolveSupportedWithoutDefinition(t *testing.T) {
+	t.Parallel()
+	devices, err := ParseDevices([]byte(`[
+		{"friendly_name": "hall/odd", "ieee_address": "0x20", "type": "Router", "supported": true,
+			"interview_state": "SUCCESSFUL", "power_source": "Mains (single phase)",
+			"definition": null, ` + hueEndpoints + `}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rule = "rules: [{match: {name: 'hall/*'}, settings: {rampRate: 5}, " +
+		"reporting: [{endpoint: 11, cluster: genLevelCtrl, attribute: currentLevel, min: 1, max: 3600}]}]"
+	targets, notes, err := Resolve(config(t, rule), devices, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNotes := []string{"rule 1: skipped settings of hall/odd, which is not supported by Zigbee2MQTT"}
+	if !slices.Equal(notes, wantNotes) {
+		t.Fatalf("notes %q", notes)
+	}
+	if len(targets) != 1 || len(targets[0].Settings) != 0 || len(targets[0].Reporting) != 1 {
+		t.Fatalf("%+v", targets)
+	}
+}

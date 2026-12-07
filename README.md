@@ -73,9 +73,21 @@ rules:
   because Zigbee2MQTT then drops the entry and zest could never see it match.
 
 A rule that matches no device is an error, which catches a typo in a model or a
-pattern. Disabled, uninterviewed, unsupported and battery-powered devices are
-skipped with a note when a pattern matches them, and are an error when a rule
-names one exactly.
+pattern. Disabled, uninterviewed and battery-powered devices are skipped with a
+note when a pattern matches them, and are an error when a rule names one
+exactly.
+
+A device that Zigbee2MQTT marks unsupported, because it generated the device's
+definition from its clusters, gets its `reporting` but not its `settings`.
+Reporting needs only the device's endpoint and cluster, which the inventory
+lists whatever the definition. Settings are checked against the exposes of the
+definition, which for a generated one need not match the device. When a pattern
+or model matches such a device, the rule's settings are skipped for it with a
+note; a rule that names it exactly and has settings is an error, though a rule
+with only reporting may name it. A rule without `reporting` that matches only
+such devices matches no device. Zigbee2MQTT gives every interviewed device a
+definition, but one without a definition is treated the same, and matches no
+`model`.
 
 ## Commands
 
