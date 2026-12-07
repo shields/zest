@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // Expose access bits from Zigbee2MQTT's exposes.
@@ -144,6 +145,44 @@ func ParseDevices(data []byte) ([]Device, error) {
 		return nil, fmt.Errorf("bridge/devices: %w", err)
 	}
 	return devices, nil
+}
+
+// Group is one entry of the retained zigbee2mqtt/bridge/groups payload.
+type Group struct {
+	ID      int      `json:"id"`
+	Name    string   `json:"friendly_name"`
+	Members []Member `json:"members"`
+}
+
+// Member is a device endpoint in a group.
+type Member struct {
+	Address  string `json:"ieee_address"`
+	Endpoint int    `json:"endpoint"`
+}
+
+// has reports whether the endpoint of the device with the address is a member.
+func (g *Group) has(address string, endpoint int) bool {
+	return slices.ContainsFunc(g.Members, func(m Member) bool {
+		return m.Endpoint == endpoint && strings.EqualFold(m.Address, address)
+	})
+}
+
+// ParseGroups decodes the retained bridge/groups payload.
+func ParseGroups(data []byte) ([]Group, error) {
+	var groups []Group
+	if err := unmarshal(data, &groups); err != nil {
+		return nil, fmt.Errorf("bridge/groups: %w", err)
+	}
+	return groups, nil
+}
+
+// Inventory is what Zigbee2MQTT has published about its devices and groups.
+// Groups are meaningful only if HaveGroups is set, since a file that declares
+// none does not need them.
+type Inventory struct {
+	Devices    []Device
+	Groups     []Group
+	HaveGroups bool
 }
 
 // coordinatorAddress returns the address of the coordinator, or "" if the

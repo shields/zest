@@ -39,7 +39,8 @@ rules:
     exclude: [hall/second, hall/sensor, porch/*]
     settings: {mode: On/Off}
 `)
-	targets, notes, err := Resolve(c, devices(t), "")
+	plan, notes, err := Resolve(c, devices(t), "")
+	targets := plan.Targets
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +69,8 @@ rules:
 	if s := targets[1].Settings; len(s) != 3 {
 		t.Fatalf("%+v", s)
 	}
-	only, _, err := Resolve(c, devices(t), "hall/s*")
+	onlyPlan, _, err := Resolve(c, devices(t), "hall/s*")
+	only := onlyPlan.Targets
 	if err != nil || len(only) != 1 || only[0].Device.Name != "hall/second" {
 		t.Fatal(only, err)
 	}
@@ -180,11 +182,11 @@ rules:
       - {endpoint: 1, cluster: haElectricalMeasurement, attribute: activePower, min: 1, max: 65000, change: 10}
       - {endpoint: 1, cluster: genOnOff, attribute: onOff, min: 0, max: 300}
 `)
-	targets, _, err := Resolve(c, devices(t), "")
+	plan, _, err := Resolve(c, devices(t), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	items := Compare(targets, "0x00", map[string]map[string]any{
+	items := Compare(plan, "0x00", map[string]map[string]any{
 		"hall/dimmer": {"rampRate": 10.0, "mode": "On/Off", "level": 2.6},
 	})
 	got := make([]string, 0, len(items))
@@ -356,7 +358,8 @@ func TestResolveUnsupported(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			targets, notes, err := Resolve(config(t, "rules: ["+tc.rule+"]"), unsupportedInventory(t), tc.only)
+			plan, notes, err := Resolve(config(t, "rules: ["+tc.rule+"]"), Inventory{Devices: unsupportedInventory(t)}, tc.only)
+			targets := plan.Targets
 			if tc.problem != "" {
 				if !errors.Is(err, ErrPlan) || !strings.Contains(err.Error(), tc.problem) {
 					t.Fatalf("%v", err)
@@ -396,10 +399,11 @@ func TestResolveSupportedWithoutDefinition(t *testing.T) {
 	}
 	const rule = "rules: [{match: {name: 'hall/*'}, settings: {rampRate: 5}, " +
 		"reporting: [{endpoint: 11, cluster: genLevelCtrl, attribute: currentLevel, min: 1, max: 3600}]}]"
-	targets, notes, err := Resolve(config(t, rule), devices, "")
+	plan, notes, err := Resolve(config(t, rule), Inventory{Devices: devices}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	targets := plan.Targets
 	wantNotes := []string{"rule 1: skipped settings of hall/odd, which is not supported by Zigbee2MQTT"}
 	if !slices.Equal(notes, wantNotes) {
 		t.Fatalf("notes %q", notes)
@@ -451,12 +455,12 @@ rules:
 			if err != nil {
 				t.Fatal(err)
 			}
-			targets, _, err := Resolve(c, devices, "")
+			plan, _, err := Resolve(c, Inventory{Devices: devices}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, it := range Compare(targets, tc.coordinator, nil) {
+			for _, it := range Compare(plan, tc.coordinator, nil) {
 				_, attribute, _ := strings.Cut(it.Key, ".")
 				got = append(got, fmt.Sprintf("%s %s %s", attribute, it.Actual, it.Status))
 			}

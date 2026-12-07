@@ -19,9 +19,10 @@ limitations under the License.
 Zest checks and applies Zigbee device settings declared in a file. The file
 gives rules that select devices by model or friendly name and list the values
 they should have: device options that Zigbee2MQTT sets through
-`<device>/set`, such as a dimmer's ramp rate or a plug's power-on behavior, and
-ZCL attribute reporting. `zest check` compares the file with what Zigbee2MQTT
-reports, and `zest apply` writes the values that differ.
+`<device>/set`, such as a dimmer's ramp rate or a plug's power-on behavior, ZCL
+attribute reporting, and the members of Zigbee2MQTT groups. `zest check`
+compares the file with what Zigbee2MQTT reports, and `zest apply` writes the
+values that differ.
 
 ## Settings file
 
@@ -89,6 +90,42 @@ such devices matches no device. Zigbee2MQTT gives every interviewed device a
 definition, but one without a definition is treated the same, and matches no
 `model`.
 
+## Groups
+
+```yaml
+groups:
+  - name: kitchen/big-light/lighting-group
+    members:
+      - name: kitchen/big-light/luminaire
+        endpoint: 11
+      - name: kitchen/big-light/dimmer
+        endpoint: 1
+```
+
+A `groups:` list declares which device endpoints belong to each Zigbee2MQTT
+group. A file may declare only groups, with no rules.
+
+- `name` is the group's exact friendly name. The group must already exist in
+  Zigbee2MQTT: zest never creates one, and a declared group that
+  `zigbee2mqtt/bridge/groups` does not list is an error.
+- Each member's `name` takes one pattern or a list, with the same globs as
+  `match`, and `endpoint` is 1 to 240. Zest adds each matching device's
+  endpoint. Entries that name the same device and endpoint count once. A group
+  may declare no members, which makes every member of it an extra.
+- Zest sends `bridge/request/group/members/add` with the group's id, the
+  device's IEEE address and the endpoint, and confirms the member only once
+  Zigbee2MQTT republishes `bridge/groups` with it, since it answers the request
+  first. Zest never removes a member or a group.
+- A pattern that matches the coordinator, or a device that is disabled, not
+  interviewed, battery powered or without the endpoint, skips it with a note. A
+  member that names such a device exactly, or an entry that matches no device at
+  all, is `blocked` instead.
+
+Group checking is opt-in. A file without `groups:` neither reads
+`bridge/groups` nor reports any group, so a file written before groups existed
+checks as before, and the broker need not let zest read that topic. A file with
+`groups:` stops with an error if `bridge/groups` was never delivered.
+
 ## Commands
 
 ```sh
@@ -103,12 +140,15 @@ an error. Every rule must still match a device in the whole inventory.
 
 `check` subscribes to Zigbee2MQTT's retained inventory and device states and
 prints every desired value beside the reported one, as `ok`, `drift`,
-`missing` (the device's state has no such key) or `unreadable` (the device has
-no retained state). It writes nothing. Reporting is compared with the
-`configured_reportings` Zigbee2MQTT recorded, not read from the device. An entry
-with the desired values is still `drift` unless Zigbee2MQTT also records the
-cluster bound to the coordinator on that endpoint: a device sends a report only
-where its binding table points.
+`missing` (the device's state has no such key, or the device is not in the
+group), `unreadable` (the device has no retained state), `blocked` (zest cannot
+write it, for the reason in the ACTUAL column) or `extra` (Zigbee2MQTT has it
+and the file does not). It writes nothing. Reporting is compared with the
+`configured_reportings` Zigbee2MQTT recorded, and group membership with
+`bridge/groups`, not read from the devices. An entry with the desired values is
+still `drift` unless Zigbee2MQTT also records the cluster bound to the
+coordinator on that endpoint: a device sends a report only where its binding
+table points.
 
 Zigbee2MQTT publishes a device's state retained only with the device option
 `retain: true`, and zest reads the default `zigbee2mqtt` base topic only.
@@ -140,15 +180,24 @@ by the inventory Zigbee2MQTT republishes. Zigbee2MQTT binds the cluster to the
 coordinator before configuring reporting, so the same request restores a lost
 binding. Zest does not remove reporting that the file stops listing.
 
+For a file with `groups:`, every group the file does not declare, and every
+member of a group that it does not declare, is listed as `extra`, apart from the
+group `default_bind_group` (id 901), whose name Zigbee2MQTT forces and which
+may be declared. An extra makes `check` and `apply` exit 1, and zest never
+removes it; removal is a manual step. Extras of the coordinator, a disabled
+device or one not interviewed are left out. With `-device`, only extra members
+of matching devices are listed, since a group is none, and a `blocked` row for
+an entry that matches no device is left out.
+
 A Zigbee2MQTT Reconfigure, a re-pair, a firmware update (after which Zigbee2MQTT
 interviews and configures the device again) or a new converter version resets
 reporting to the converter's defaults; `zest apply` restores it.
 
 The exit status is 0 when everything matches or every write was confirmed, 1
 when something differs, a write was not confirmed or confirmation was declined,
-and 2 on an error. Values held back for a firmware update leave `apply`'s status
-at 0, since the next run writes them; a setting held back for want of retained
-state makes it 1.
+and 2 on an error. A `blocked` or `extra` row also makes it 1. Values held back
+for a firmware update leave `apply`'s status at 0, since the next run writes
+them; a setting held back for want of retained state makes it 1.
 
 A failed connection is retried for 15 s, so a client that a network policy has
 not admitted yet still connects. A refusal by the broker, such as for a wrong
@@ -167,11 +216,13 @@ such as a busy server.
 Zest subscribes to `zigbee2mqtt/#` and relies on the broker to deliver only
 what it may read. It needs:
 
-| Operation      | MQTT topics                                                                                                                                                                           |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read           | `zigbee2mqtt/bridge/state`, `zigbee2mqtt/bridge/devices`, `zigbee2mqtt/bridge/response/device/reporting/configure` and the state topics of every device, which the update guard reads |
-| Write          | `zigbee2mqtt/+/set`, `zigbee2mqtt/+/get` and `zigbee2mqtt/bridge/request/device/reporting/configure`                                                                                  |
-| Read and write | `zest/sync`                                                                                                                                                                           |
+| Operation             | MQTT topics                                                                                                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read                  | `zigbee2mqtt/bridge/state`, `zigbee2mqtt/bridge/devices`, `zigbee2mqtt/bridge/response/device/reporting/configure` and the state topics of every device, which the update guard reads |
+| Write                 | `zigbee2mqtt/+/set`, `zigbee2mqtt/+/get` and `zigbee2mqtt/bridge/request/device/reporting/configure`                                                                                  |
+| Read, with `groups:`  | `zigbee2mqtt/bridge/groups` and `zigbee2mqtt/bridge/response/group/members/add`                                                                                                       |
+| Write, with `groups:` | `zigbee2mqtt/bridge/request/group/members/add`                                                                                                                                        |
+| Read and write        | `zest/sync`                                                                                                                                                                           |
 
 Deny writes to `zigbee2mqtt/bridge/set` and `zigbee2mqtt/bridge/get`, which
 the `+` patterns would otherwise allow.

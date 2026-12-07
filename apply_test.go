@@ -34,12 +34,15 @@ import (
 type fakeZ2M struct {
 	in        chan Packet
 	inventory string
+	groups    string
 	bridge    string
 	states    map[string]map[string]any
 	names     map[string]string
 
 	noSync    bool
 	noDevices bool
+	noGroups  bool
+	member    string
 	set       string
 	get       string
 	report    string
@@ -53,13 +56,13 @@ type fakeZ2M struct {
 
 func newFake() *fakeZ2M {
 	return &fakeZ2M{
-		in: make(chan Packet, 64), inventory: inventory, bridge: `{"state":"online"}`,
+		in: make(chan Packet, 64), inventory: inventory, groups: groupsInventory, bridge: `{"state":"online"}`,
 		states: map[string]map[string]any{
 			"hall/dimmer": {"rampRate": 10, "mode": "Dimmer", "limit": 5, "update": map[string]any{"state": "idle"}},
 			"hall/second": {"rampRate": 10, "mode": "On/Off"},
 		},
 		names: map[string]string{"0x01": "hall/dimmer", "0x02": "hall/second"},
-		set:   "echo", get: "echo", report: "ok",
+		set:   "echo", get: "echo", report: "ok", member: "ok",
 	}
 }
 
@@ -81,12 +84,16 @@ func (z *fakeZ2M) Subscribe(context.Context, []string) error {
 	if !z.noDevices {
 		z.push(devicesTopic, []byte(z.inventory), true)
 	}
+	if !z.noGroups {
+		z.push(groupsTopic, []byte(z.groups), true)
+	}
 	for name, state := range z.states {
 		z.push(root+name, state, true)
 	}
 	z.push("elsewhere", []byte("ignored"), false)
 	z.push(root+"bridge/info", []byte("ignored"), true)
 	z.push(reportingAnswer, []byte("stale"), true)
+	z.push(memberAnswer, []byte("stale"), true)
 	return nil
 }
 
@@ -115,6 +122,8 @@ func (z *fakeZ2M) Publish(_ context.Context, topic string, data []byte, _ bool) 
 		z.answer(name, z.get, nil)
 	case topic == root+reportingTopic:
 		z.configure(body)
+	case topic == root+memberTopic:
+		z.join(body)
 	default:
 	}
 	return nil
@@ -164,9 +173,45 @@ func (z *fakeZ2M) configure(body map[string]any) {
 	}
 }
 
+// join answers a members/add request. Like Zigbee2MQTT it answers first and
+// republishes bridge/groups afterwards.
+func (z *fakeZ2M) join(body map[string]any) {
+	tx := body["transaction"]
+	switch z.member {
+	case "ok":
+		var req struct {
+			Group    int    `json:"group"`
+			Device   string `json:"device"`
+			Endpoint int    `json:"endpoint"`
+		}
+		raw, _ := json.Marshal(body)
+		json.Unmarshal(raw, &req)
+		var groups []Group
+		json.Unmarshal([]byte(z.groups), &groups)
+		for i := range groups {
+			if groups[i].ID == req.Group {
+				groups[i].Members = append(groups[i].Members, Member{Address: req.Device, Endpoint: req.Endpoint})
+			}
+		}
+		data, _ := json.Marshal(groups)
+		z.groups = string(data)
+		z.push(memberAnswer, map[string]any{"status": "ok", "transaction": tx}, false)
+		z.push(groupsTopic, data, true)
+	case "stale":
+		z.push(memberAnswer, map[string]any{"status": "ok", "transaction": tx}, false)
+	case "error":
+		z.push(memberAnswer, map[string]any{
+			"status": "error", "error": "Group 'x' does not exist", "transaction": tx,
+		}, false)
+	case "break":
+		z.push(memberAnswer, []byte("bad"), false)
+	default:
+	}
+}
+
 var quick = Timeouts{
 	Sync: 5 * time.Second, Set: 5 * time.Second, Get: 5 * time.Second,
-	Reporting: 5 * time.Second, Inventory: 5 * time.Second,
+	Reporting: 5 * time.Second, Member: 5 * time.Second, Inventory: 5 * time.Second,
 }
 
 const settings = `
