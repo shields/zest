@@ -40,9 +40,10 @@ var attributeName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 var defaultReserved = List{"brightness", "color", "color_mode", "color_temp", "effect", "state", "transition"}
 
 // Config is the desired state: rules applied in order, the later rule winning
-// for the same device and key. Reserved names keys that no rule may set, such
-// as live state or a value a home controller changes as conditions change,
-// which a fixed value would fight.
+// for the same device and key. Reserved names more keys that no rule may set,
+// such as a value a home controller changes as conditions change, which a fixed
+// value would fight. The keys in defaultReserved, of live state and of a single
+// command, are always reserved.
 type Config struct {
 	Reserved List   `yaml:"reserved"`
 	Rules    []Rule `yaml:"rules"`
@@ -121,10 +122,7 @@ func Load(r io.Reader) (*Config, error) {
 }
 
 func (c *Config) reservedKeys() List {
-	if c.Reserved == nil {
-		return defaultReserved
-	}
-	return c.Reserved
+	return slices.Concat(defaultReserved, c.Reserved)
 }
 
 func (c *Config) lint() error {

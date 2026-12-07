@@ -62,11 +62,11 @@ rules:
   separately, since exposes can depend on firmware. Composite properties are
   not supported. Reserved keys are refused, with or without an endpoint suffix
   such as `_l1`.
-- `reserved` lists the keys no rule may set: live state, and any value that a
-  home controller changes as conditions change, which a fixed value would
-  fight. When the file has no `reserved`, it is `brightness`, `color`,
-  `color_mode`, `color_temp`, `effect`, `state` and `transition`. A list
-  replaces these, so repeat any of them that should stay reserved.
+- `reserved` lists more keys that no rule may set, such as a value that a home
+  controller changes as conditions change, which a fixed value would fight. The
+  keys of live state and of a single command, `brightness`, `color`,
+  `color_mode`, `color_temp`, `effect`, `state` and `transition`, are always
+  reserved.
 - `reporting` entries are in the device's raw units, with intervals in seconds.
   The `attribute` is a ZCL attribute name, not a number. Omit `change` for a
   discrete attribute. A `max` of 65535, which turns reporting off, is refused,
