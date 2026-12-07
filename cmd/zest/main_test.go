@@ -153,6 +153,16 @@ func TestRun(t *testing.T) {
 			code: 0, stdout: "1/1 hall/dimmer rampRate: set",
 		},
 		{
+			name: "firmware update", args: []string{"apply", "-yes"}, state: `{"rampRate": 5, "update": {"state": "updating"}}`,
+			env:  map[string]string{"ZEST_FILE": settings, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
+			code: 0, stdout: "Nothing can be written now.",
+		},
+		{
+			name: "no state", args: []string{"apply", "-yes"}, state: `{}`,
+			env:  map[string]string{"ZEST_FILE": settings, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
+			code: 1, stdout: "Nothing can be written now.",
+		},
+		{
 			name: "yes", args: []string{"apply", "-yes"}, state: `{"rampRate": 5}`,
 			env:  map[string]string{"ZEST_FILE": settings, "MQTT_URL": "u", "MQTT_PASSWORD_FILE": secret},
 			code: 0, stdout: "1/1 hall/dimmer rampRate: set",
