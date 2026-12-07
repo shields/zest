@@ -103,10 +103,11 @@ says `online`. Zigbee2MQTT replaces it with `offline` when it stops, and leaves
 its inventory and device states behind, so a stopped one would otherwise show
 stale values and ignore every write.
 
-`apply` prints the values that differ and asks for confirmation, or takes
-`-yes`. It writes nothing to a device with a firmware update in progress or
-queued, as far as the device states it can read show, and reports those values
-as not written. It writes one value at a time,
+`apply` prints the values that differ and asks for confirmation of those it can
+write, or takes `-yes`. It writes nothing to a device with a firmware update in
+progress or queued, as far as the device states it can read show, and no setting
+to a device with no retained state, and notes each such device. It writes one
+value at a time,
 `-pace` apart (2 s by default), and before each write plans again, so a value
 that changed meanwhile is skipped and a device that left the inventory is
 reported. A setting goes to `zigbee2mqtt/<ieee address>/set` alone, since
