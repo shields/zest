@@ -184,7 +184,7 @@ rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	items := Compare(targets, map[string]map[string]any{
+	items := Compare(targets, "0x00", map[string]map[string]any{
 		"hall/dimmer": {"rampRate": 10.0, "mode": "On/Off", "level": 2.6},
 	})
 	got := make([]string, 0, len(items))
@@ -406,5 +406,63 @@ func TestResolveSupportedWithoutDefinition(t *testing.T) {
 	}
 	if len(targets) != 1 || len(targets[0].Settings) != 0 || len(targets[0].Reporting) != 1 {
 		t.Fatalf("%+v", targets)
+	}
+}
+
+func TestCompareCoordinatorBinding(t *testing.T) {
+	t.Parallel()
+	c := config(t, `
+rules:
+  - match: {name: hall/dimmer}
+    reporting:
+      - {endpoint: 1, cluster: haElectricalMeasurement, attribute: activePower, min: 10, max: 65000, change: 50}
+      - {endpoint: 1, cluster: genOnOff, attribute: onOff, min: 0, max: 300}
+      - {endpoint: 1, cluster: haElectricalMeasurement, attribute: rmsVoltage, min: 1, max: 600}
+`)
+	const unbound = "activePower min 10 max 65000 change 50, not bound to the coordinator drift"
+	for _, tc := range []struct {
+		name, bindings, coordinator string
+		want                        []string
+	}{
+		{"unbound", `"bindings": []`, "0x00", []string{
+			unbound, "onOff min 0 max 65000, not bound to the coordinator drift", "rmsVoltage - missing",
+		}},
+		{
+			"bound elsewhere", `"bindings": [
+				{"cluster": "haElectricalMeasurement", "target": {"type": "endpoint", "ieee_address": "0x02", "endpoint": 1}},
+				{"cluster": "genOnOff", "target": {"type": "group", "id": 7}}]`, "0x00",
+			[]string{unbound, "onOff min 0 max 65000, not bound to the coordinator drift", "rmsVoltage - missing"},
+		},
+		{"address case", coordinatorBindings, "0X00", []string{
+			"activePower min 10 max 65000 change 50 ok", "onOff min 0 max 65000 drift", "rmsVoltage - missing",
+		}},
+		{"no coordinator", coordinatorBindings, "", []string{
+			unbound, "onOff min 0 max 65000, not bound to the coordinator drift", "rmsVoltage - missing",
+		}},
+		{
+			"no coordinator, unaddressed binding", `"bindings": [
+				{"cluster": "haElectricalMeasurement", "target": {"type": "endpoint", "endpoint": 1}}]`, "",
+			[]string{unbound, "onOff min 0 max 65000, not bound to the coordinator drift", "rmsVoltage - missing"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			devices, err := ParseDevices([]byte(strings.Replace(inventory, coordinatorBindings, tc.bindings, 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets, _, err := Resolve(c, devices, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, it := range Compare(targets, tc.coordinator, nil) {
+				_, attribute, _ := strings.Cut(it.Key, ".")
+				got = append(got, fmt.Sprintf("%s %s %s", attribute, it.Actual, it.Status))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got:\n%s", strings.Join(got, "\n"))
+			}
+		})
 	}
 }

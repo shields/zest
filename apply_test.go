@@ -139,10 +139,18 @@ func (z *fakeZ2M) answer(name, mode string, values map[string]any) {
 func (z *fakeZ2M) configure(body map[string]any) {
 	tx := body["transaction"]
 	switch z.report {
-	case "ok":
-		z.push(devicesTopic, []byte(strings.Replace(z.inventory, reporting,
-			`{"cluster": "haElectricalMeasurement", "attribute": "activePower", "minimum_report_interval": 1,
-			"maximum_report_interval": 65000, "reportable_change": 10}`, 1)), true)
+	case "ok", "unbound":
+		entry, _ := json.Marshal(map[string]any{
+			"cluster": body["cluster"], "attribute": body["attribute"],
+			"minimum_report_interval": body["minimum_report_interval"],
+			"maximum_report_interval": body["maximum_report_interval"],
+			"reportable_change":       body["reportable_change"],
+		})
+		configured := strings.Replace(z.inventory, reporting, string(entry), 1)
+		if z.report == "ok" {
+			configured = strings.Replace(configured, `"bindings": []`, coordinatorBindings, 1)
+		}
+		z.push(devicesTopic, []byte(configured), true)
 		z.push(reportingAnswer, map[string]any{"status": "ok", "transaction": tx}, false)
 	case "stale":
 		z.push(reportingAnswer, map[string]any{"status": "ok", "transaction": tx}, false)
@@ -335,6 +343,26 @@ func TestApply(t *testing.T) {
 	}
 }
 
+const unboundReporting = `rules: [{match: {name: hall/dimmer}, reporting: [{endpoint: 1,
+  cluster: haElectricalMeasurement, attribute: activePower, min: 10, max: 65000, change: 50}]}]`
+
+func unbindDimmer(z *fakeZ2M) {
+	z.inventory = strings.Replace(inventory, coordinatorBindings, `"bindings": []`, 1)
+}
+
+func TestApplyBindsCoordinator(t *testing.T) {
+	t.Parallel()
+	z := newFake()
+	unbindDimmer(z)
+	s := openSession(t, z)
+	o, out := options(t, unboundReporting)
+	clean, err := Apply(t.Context(), s, o)
+	if err != nil || !clean || !strings.Contains(out.String(),
+		"1/1 hall/dimmer reporting 1/haElectricalMeasurement.activePower: confirmed\n") {
+		t.Fatal(clean, err, out)
+	}
+}
+
 func TestApplyOutcomes(t *testing.T) {
 	t.Parallel()
 	const one = "rules: [{match: {name: hall/dimmer}, settings: {rampRate: 20}}]"
@@ -362,6 +390,10 @@ func TestApplyOutcomes(t *testing.T) {
 		{"refused", report, func(z *fakeZ2M) { z.report = "error" }, nil, "failed: Device did not respond"},
 		{
 			"not recorded", report, func(z *fakeZ2M) { z.report = "stale" },
+			func(t *Timeouts) *time.Duration { return &t.Inventory }, "unconfirmed: zigbee2mqtt/bridge/devices",
+		},
+		{
+			"binding not recorded", unboundReporting, func(z *fakeZ2M) { unbindDimmer(z); z.report = "unbound" },
 			func(t *Timeouts) *time.Duration { return &t.Inventory }, "unconfirmed: zigbee2mqtt/bridge/devices",
 		},
 	} {

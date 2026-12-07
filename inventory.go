@@ -100,10 +100,26 @@ func unmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v, jsontext.AllowInvalidUTF8(true))
 }
 
-// Endpoint holds the clusters and reporting Zigbee2MQTT knows for an endpoint.
+// Endpoint holds the clusters, bindings and reporting Zigbee2MQTT knows for an
+// endpoint.
 type Endpoint struct {
 	Clusters  Clusters        `json:"clusters"`
+	Bindings  []Binding       `json:"bindings"`
 	Reporting []ReportingSeen `json:"configured_reportings"`
+}
+
+// Binding is an entry of an endpoint's binding table as Zigbee2MQTT recorded
+// it. A binding to a device or the coordinator has the type "endpoint" and the
+// device's address; one to a group has the type "group".
+type Binding struct {
+	Cluster string        `json:"cluster"`
+	Target  BindingTarget `json:"target"`
+}
+
+// BindingTarget is where a binding sends a cluster's reports and commands.
+type BindingTarget struct {
+	Type    string `json:"type"`
+	Address string `json:"ieee_address"`
 }
 
 // Clusters lists an endpoint's server (input) and client (output) clusters.
@@ -128,6 +144,17 @@ func ParseDevices(data []byte) ([]Device, error) {
 		return nil, fmt.Errorf("bridge/devices: %w", err)
 	}
 	return devices, nil
+}
+
+// coordinatorAddress returns the address of the coordinator, or "" if the
+// inventory lists none.
+func coordinatorAddress(devices []Device) string {
+	for _, d := range devices {
+		if d.Type == "Coordinator" {
+			return d.Address
+		}
+	}
+	return ""
 }
 
 // ParseState decodes a device's state payload; an empty payload clears it.

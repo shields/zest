@@ -44,6 +44,10 @@ const dimmerExposes = `[
 const reporting = `{"cluster": "haElectricalMeasurement", "attribute": "activePower",
 	"minimum_report_interval": 10, "maximum_report_interval": 65000, "reportable_change": 50}`
 
+const coordinatorBindings = `"bindings": [
+	{"cluster": "haElectricalMeasurement", "target": {"type": "endpoint", "ieee_address": "0x00", "endpoint": 1}},
+	{"cluster": "genOnOff", "target": {"type": "endpoint", "ieee_address": "0x00", "endpoint": 1}}]`
+
 func dimmer(name, address, extra string) string {
 	if !strings.Contains(extra, "interview_state") {
 		extra += `"interview_state": "SUCCESSFUL",`
@@ -51,7 +55,7 @@ func dimmer(name, address, extra string) string {
 	return `{"friendly_name": "` + name + `", "ieee_address": "` + address + `", "type": "Router",
 		"power_source": "Mains (single phase)", "supported": true, ` + extra + `
 		"definition": {"model": "DIM-1", "vendor": "Acme", "exposes": ` + dimmerExposes + `},
-		"endpoints": {"1": {"clusters": {"input": ["genOnOff", "haElectricalMeasurement"]},
+		"endpoints": {"1": {"clusters": {"input": ["genOnOff", "haElectricalMeasurement"]}, ` + coordinatorBindings + `,
 			"configured_reportings": [` + reporting + `,
 				{"cluster": "genOnOff", "attribute": "onOff", "minimum_report_interval": 0,
 					"maximum_report_interval": 65000}]}}}`
