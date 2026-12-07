@@ -108,7 +108,7 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			"rules: [{name: x, match: {model: m}}]",
-			"rule 1 (x): no settings or reporting",
+			"rule 1 (x): no settings, reporting or binds",
 		},
 		{
 			"rules: [{match: {model: m}, settings: {state: 'ON'}}]",

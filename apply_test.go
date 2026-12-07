@@ -19,9 +19,11 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +45,7 @@ type fakeZ2M struct {
 	noDevices bool
 	noGroups  bool
 	member    string
+	bindMode  string
 	set       string
 	get       string
 	report    string
@@ -62,7 +65,7 @@ func newFake() *fakeZ2M {
 			"hall/second": {"rampRate": 10, "mode": "On/Off"},
 		},
 		names: map[string]string{"0x01": "hall/dimmer", "0x02": "hall/second"},
-		set:   "echo", get: "echo", report: "ok", member: "ok",
+		set:   "echo", get: "echo", report: "ok", member: "ok", bindMode: "ok",
 	}
 }
 
@@ -94,6 +97,7 @@ func (z *fakeZ2M) Subscribe(context.Context, []string) error {
 	z.push(root+"bridge/info", []byte("ignored"), true)
 	z.push(reportingAnswer, []byte("stale"), true)
 	z.push(memberAnswer, []byte("stale"), true)
+	z.push(bindAnswer, []byte("stale"), true)
 	return nil
 }
 
@@ -124,6 +128,8 @@ func (z *fakeZ2M) Publish(_ context.Context, topic string, data []byte, _ bool) 
 		z.configure(body)
 	case topic == root+memberTopic:
 		z.join(body)
+	case topic == root+bindTopic:
+		z.bind(body)
 	default:
 	}
 	return nil
@@ -209,9 +215,68 @@ func (z *fakeZ2M) join(body map[string]any) {
 	}
 }
 
+func field[T any](m map[string]any, key string) T {
+	v, ok := m[key].(T)
+	if !ok {
+		panic(fmt.Sprintf("%s is %T", key, m[key]))
+	}
+	return v
+}
+
+// bind answers a bind request. Like Zigbee2MQTT it republishes bridge/devices
+// before it answers. A partial bind names its first cluster as failed, and a
+// short one leaves its last cluster out of both lists.
+func (z *fakeZ2M) bind(body map[string]any) {
+	tx := body["transaction"]
+	sent := field[[]any](body, "clusters")
+	done, failed := sent, []any{}
+	switch z.bindMode {
+	case "partial":
+		done, failed = sent[1:], sent[:1]
+	case "short":
+		done = sent[:len(sent)-1]
+	case "stale":
+		z.push(bindAnswer, map[string]any{"status": "ok", "transaction": tx, "data": map[string]any{
+			"clusters": sent, "failed": failed,
+		}}, false)
+		return
+	case "error":
+		z.push(bindAnswer, map[string]any{"status": "error", "error": "Failed to bind", "transaction": tx}, false)
+		return
+	case "break":
+		z.push(bindAnswer, []byte("bad"), false)
+		return
+	case "ok":
+	default:
+		return
+	}
+	var devices []map[string]any
+	json.Unmarshal([]byte(z.inventory), &devices)
+	for _, d := range devices {
+		if d["ieee_address"] != body["from"] {
+			continue
+		}
+		ep := field[map[string]any](field[map[string]any](d, "endpoints"),
+			strconv.Itoa(int(field[float64](body, "from_endpoint"))))
+		target := map[string]any{"type": "group", "id": body["to"]}
+		if to, ok := body["to_endpoint"]; ok {
+			target = map[string]any{"type": "endpoint", "ieee_address": body["to"], "endpoint": to}
+		}
+		for _, c := range done {
+			ep["bindings"] = append(field[[]any](ep, "bindings"), map[string]any{"cluster": c, "target": target})
+		}
+	}
+	data, _ := json.Marshal(devices)
+	z.inventory = string(data)
+	z.push(devicesTopic, data, true)
+	z.push(bindAnswer, map[string]any{"status": "ok", "transaction": tx, "data": map[string]any{
+		"clusters": done, "failed": failed,
+	}}, false)
+}
+
 var quick = Timeouts{
 	Sync: 5 * time.Second, Set: 5 * time.Second, Get: 5 * time.Second,
-	Reporting: 5 * time.Second, Member: 5 * time.Second, Inventory: 5 * time.Second,
+	Reporting: 5 * time.Second, Member: 5 * time.Second, Bind: 5 * time.Second, Inventory: 5 * time.Second,
 }
 
 const settings = `
@@ -355,8 +420,8 @@ func TestApply(t *testing.T) {
 	for _, line := range []string{
 		"1/4 hall/dimmer rampRate: set; Zigbee2MQTT's state shows 20\n",
 		"2/4 hall/dimmer limit: set\n",
-		"3/4 hall/dimmer reporting 1/haElectricalMeasurement.activePower: confirmed\n",
-		"4/4 hall/second mode: set; Zigbee2MQTT's state shows Dimmer\n",
+		"3/4 hall/second mode: set; Zigbee2MQTT's state shows Dimmer\n",
+		"4/4 hall/dimmer reporting 1/haElectricalMeasurement.activePower: confirmed\n",
 	} {
 		if !strings.Contains(out.String(), line) {
 			t.Fatalf("missing %q in:\n%s", line, out)

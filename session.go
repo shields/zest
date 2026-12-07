@@ -33,6 +33,8 @@ const (
 	reportingAnswer = root + "bridge/response/device/reporting/configure"
 	memberTopic     = "bridge/request/group/members/add"
 	memberAnswer    = root + "bridge/response/group/members/add"
+	bindTopic       = "bridge/request/device/bind"
+	bindAnswer      = root + "bridge/response/device/bind"
 	syncTopic       = "zest/sync"
 )
 
@@ -51,13 +53,14 @@ type Timeouts struct {
 	Get       time.Duration
 	Reporting time.Duration
 	Member    time.Duration
+	Bind      time.Duration
 	Inventory time.Duration
 }
 
 // DefaultTimeouts allow for herdsman's 10 s request timeout and its retries.
 var DefaultTimeouts = Timeouts{
 	Sync: 15 * time.Second, Set: 20 * time.Second, Get: 20 * time.Second,
-	Reporting: 30 * time.Second, Member: 30 * time.Second, Inventory: 10 * time.Second,
+	Reporting: 30 * time.Second, Member: 30 * time.Second, Bind: 120 * time.Second, Inventory: 10 * time.Second,
 }
 
 type answerData struct {
@@ -172,7 +175,7 @@ func (s *Session) handle(p Packet) {
 	case groupsTopic:
 		groups, err := ParseGroups(p.Payload)
 		s.groups, s.haveGroups, s.groupsErr = groups, err == nil, err
-	case reportingAnswer, memberAnswer:
+	case reportingAnswer, memberAnswer, bindAnswer:
 		if p.Retain {
 			return
 		}
@@ -233,7 +236,7 @@ type view struct {
 	states map[string]map[string]any
 
 	// groupsErr is why bridge/groups did not parse; only a file that declares
-	// groups needs it.
+	// groups or bindings needs it.
 	groupsErr error
 }
 

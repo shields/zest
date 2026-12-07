@@ -20,8 +20,22 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+const (
+	typeGroup       = "group"
+	typeCoordinator = "Coordinator"
+)
+
+func (inv Inventory) deviceAt(address string) *Device {
+	i := slices.IndexFunc(inv.Devices, func(d Device) bool { return strings.EqualFold(d.Address, address) })
+	if i < 0 {
+		return nil
+	}
+	return &inv.Devices[i]
+}
 
 // Expose access bits from Zigbee2MQTT's exposes.
 const (
@@ -119,13 +133,28 @@ type Binding struct {
 
 // BindingTarget is where a binding sends a cluster's reports and commands.
 type BindingTarget struct {
-	Type    string `json:"type"`
-	Address string `json:"ieee_address"`
+	Type     string `json:"type"`
+	Address  string `json:"ieee_address"`
+	Endpoint int    `json:"endpoint"`
+	ID       int    `json:"id"`
+}
+
+// key names the target as DesiredBind.Target does.
+func (t BindingTarget) key() string {
+	if t.Type == typeGroup {
+		return "group " + strconv.Itoa(t.ID)
+	}
+	return endpointKey(t.Address, t.Endpoint)
+}
+
+func endpointKey(address string, endpoint int) string {
+	return strings.ToLower(address) + "/" + strconv.Itoa(endpoint)
 }
 
 // Clusters lists an endpoint's server (input) and client (output) clusters.
 type Clusters struct {
-	Input []string `json:"input"`
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
 }
 
 // ReportingSeen is a reporting entry as Zigbee2MQTT recorded it. The attribute
@@ -178,7 +207,7 @@ func ParseGroups(data []byte) ([]Group, error) {
 
 // Inventory is what Zigbee2MQTT has published about its devices and groups.
 // Groups are meaningful only if HaveGroups is set, since a file that declares
-// none does not need them.
+// no groups or bindings does not need them.
 type Inventory struct {
 	Devices    []Device
 	Groups     []Group
@@ -189,7 +218,7 @@ type Inventory struct {
 // inventory lists none.
 func coordinatorAddress(devices []Device) string {
 	for _, d := range devices {
-		if d.Type == "Coordinator" {
+		if d.Type == typeCoordinator {
 			return d.Address
 		}
 	}

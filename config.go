@@ -33,9 +33,11 @@ var ErrConfig = errors.New("invalid settings file")
 
 const maxReportInterval = 65535
 
-// Zigbee2MQTT looks an attribute given as a string up by name only, so a number
-// would never be found.
-var attributeName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+// Zigbee2MQTT looks an attribute or a cluster given as a string up by name
+// only, so a number would never be found.
+var zclName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+
+var ieeeAddress = regexp.MustCompile(`^0[xX][0-9A-Fa-f]{16}$`)
 
 var defaultReserved = List{"brightness", "color", "color_mode", "color_temp", "effect", "state", "transition"}
 
@@ -64,13 +66,31 @@ type MemberDecl struct {
 	Endpoint int  `yaml:"endpoint"`
 }
 
-// Rule selects devices and gives the settings and reporting they should have.
+// Rule selects devices and gives the settings, reporting and bindings they
+// should have.
 type Rule struct {
 	Name      string         `yaml:"name"`
 	Match     Match          `yaml:"match"`
 	Exclude   List           `yaml:"exclude"`
 	Settings  map[string]any `yaml:"settings"`
 	Reporting []Reporting    `yaml:"reporting"`
+	Binds     []BindDecl     `yaml:"binds"`
+}
+
+// BindDecl binds clusters of one endpoint of each selected device to a group,
+// or to an endpoint of another device.
+type BindDecl struct {
+	Endpoint int    `yaml:"endpoint"`
+	To       BindTo `yaml:"to"`
+	Clusters List   `yaml:"clusters"`
+}
+
+// BindTo is the target of a binding: exactly one of Group, by its friendly
+// name, and Device, by its friendly name together with Endpoint.
+type BindTo struct {
+	Group    string `yaml:"group"`
+	Device   string `yaml:"device"`
+	Endpoint int    `yaml:"endpoint"`
 }
 
 // Match selects devices whose model is in Model and whose friendly name
@@ -167,9 +187,15 @@ func (c *Config) lint() error {
 	return nil
 }
 
-// needsGroups reports whether checking the file needs bridge/groups.
+func (c *Config) hasBinds() bool {
+	return slices.ContainsFunc(c.Rules, func(r Rule) bool { return len(r.Binds) > 0 })
+}
+
+// needsGroups reports whether checking the file needs bridge/groups: a group
+// is declared, or a binding may target one or has to name the groups of the
+// bindings that the file does not declare.
 func (c *Config) needsGroups() bool {
-	return len(c.Groups) > 0
+	return len(c.Groups) > 0 || c.hasBinds()
 }
 
 func (c *Config) groupProblems() []string {
@@ -221,8 +247,8 @@ func (r *Rule) problems(reserved List) []string {
 			out = append(out, fmt.Sprintf("bad name pattern %q", pattern))
 		}
 	}
-	if len(r.Settings) == 0 && len(r.Reporting) == 0 {
-		out = append(out, "no settings or reporting")
+	if len(r.Settings) == 0 && len(r.Reporting) == 0 && len(r.Binds) == 0 {
+		out = append(out, "no settings, reporting or binds")
 	}
 	for _, key := range sortedKeys(r.Settings) {
 		value := r.Settings[key]
@@ -242,6 +268,55 @@ func (r *Rule) problems(reserved List) []string {
 	for _, rep := range r.Reporting {
 		out = append(out, rep.problems()...)
 	}
+	for i, b := range r.Binds {
+		label := fmt.Sprintf("bind %d", i+1)
+		out = append(out, b.problems(label)...)
+		if slices.ContainsFunc(r.Binds[:i], func(o BindDecl) bool { return o.Endpoint == b.Endpoint && o.To == b.To }) {
+			out = append(out, label+": repeats the endpoint and target of an earlier bind; list its clusters there")
+		}
+	}
+	return out
+}
+
+func (b BindDecl) problems(label string) []string {
+	var out []string
+	if b.Endpoint < 1 || b.Endpoint > 240 {
+		out = append(out, label+": endpoint must be 1 to 240")
+	}
+	to := b.To
+	switch {
+	case (to.Group == "") == (to.Device == ""):
+		out = append(out, label+": to needs exactly one of group and device")
+	case to.Group != "":
+		if to.Endpoint != 0 {
+			out = append(out, label+": to.endpoint is only for a device")
+		}
+	default:
+		if strings.ContainsAny(to.Device, `*?[\`) {
+			out = append(out, fmt.Sprintf("%s: to.device %q must be one name, not a pattern", label, to.Device))
+		}
+		if strings.EqualFold(to.Device, "coordinator") {
+			out = append(out, label+": to.device cannot be the coordinator")
+		}
+		if ieeeAddress.MatchString(to.Device) {
+			out = append(out, fmt.Sprintf("%s: to.device %s must be a friendly name, not an address", label, to.Device))
+		}
+		if to.Endpoint < 1 || to.Endpoint > 240 {
+			out = append(out, label+": to.endpoint must be 1 to 240")
+		}
+	}
+	if len(b.Clusters) == 0 {
+		out = append(out, label+": no clusters")
+	}
+	for i, c := range b.Clusters {
+		switch {
+		case !zclName.MatchString(c):
+			out = append(out, fmt.Sprintf("%s: %q must be a ZCL cluster name", label, c))
+		case slices.Contains(b.Clusters[:i], c):
+			out = append(out, fmt.Sprintf("%s: cluster %s is listed twice", label, c))
+		default:
+		}
+	}
 	return out
 }
 
@@ -253,7 +328,7 @@ func (r Reporting) problems() []string {
 	}
 	if r.Cluster == "" || r.Attribute == "" {
 		out = append(out, "reporting needs a cluster and an attribute")
-	} else if !attributeName.MatchString(r.Attribute) {
+	} else if !zclName.MatchString(r.Attribute) {
 		out = append(out, fmt.Sprintf("reporting %s: the attribute must be a ZCL attribute name", name))
 	}
 	// A maximum of 0xffff turns reporting off, and Zigbee2MQTT then drops the
