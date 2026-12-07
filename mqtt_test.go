@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -333,43 +334,94 @@ func startBroker(ctx context.Context, t *testing.T) string {
 
 func TestConnectRetries(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	broker := newFakeBroker(t, hangUp)
-	failed := make(chan struct{})
-	var once sync.Once
-	connect := func(ctx context.Context, cfg autopaho.ClientConfig) (*autopaho.ConnectionManager, error) {
-		next := cfg.OnConnectError
-		cfg.OnConnectError = func(err error) {
-			next(err)
-			once.Do(func() { close(failed) })
-		}
-		return autopaho.NewConnection(ctx, cfg)
-	}
-	result := make(chan error, 1)
-	go func() {
-		result <- connectWith(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: 10 * time.Second},
-			connect, noop)
-	}()
-	select {
-	case <-failed:
-	case err := <-result:
-		t.Fatal("connected without a failure first", err)
-	}
-	broker.reason.Store(int32(packets.ConnackSuccess))
-	if err := <-result; err != nil {
-		t.Fatal(err)
+	for _, first := range []int32{
+		hangUp, int32(packets.ConnackServerBusy), int32(packets.ConnackUnspecifiedError),
+		int32(packets.ConnackConnectionRateExceeded),
+	} {
+		t.Run(strconv.Itoa(int(first)), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			broker := newFakeBroker(t, first)
+			failed := make(chan struct{})
+			var once sync.Once
+			connect := func(ctx context.Context, cfg autopaho.ClientConfig) (*autopaho.ConnectionManager, error) {
+				next := cfg.OnConnectError
+				cfg.OnConnectError = func(err error) {
+					next(err)
+					once.Do(func() { close(failed) })
+				}
+				return autopaho.NewConnection(ctx, cfg)
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- connectWith(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: 10 * time.Second},
+					connect, noop)
+			}()
+			select {
+			case <-failed:
+			case err := <-result:
+				t.Fatal("connected without a failure first", err)
+			}
+			broker.reason.Store(int32(packets.ConnackSuccess))
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
 func TestConnectRefusedByBroker(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	broker := newFakeBroker(t, int32(packets.ConnackNotAuthorized))
+	for _, reason := range []byte{
+		packets.ConnackNotAuthorized, packets.ConnackBadUsernameOrPassword, packets.ConnackBanned,
+		packets.ConnackUseAnotherServer,
+	} {
+		t.Run(strconv.Itoa(int(reason)), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			broker := newFakeBroker(t, int32(reason))
+			start := time.Now()
+			err := Dial(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: time.Minute}, noop)
+			refusal, refused := errors.AsType[*autopaho.ConnackError](err)
+			if !refused || refusal.ReasonCode != reason || time.Since(start) > 10*time.Second {
+				t.Fatal(time.Since(start), err)
+			}
+		})
+	}
+}
+
+func TestFinal(t *testing.T) {
+	t.Parallel()
+	refusal := func(reason byte) error {
+		return autopaho.NewConnackError(errDenied, &paho.Connack{ReasonCode: reason})
+	}
+	for _, reason := range transient {
+		if final(refusal(reason)) {
+			t.Errorf("%#x is final", reason)
+		}
+	}
+	for _, reason := range []byte{
+		packets.ConnackMalformedPacket, packets.ConnackBadUsernameOrPassword, packets.ConnackNotAuthorized,
+		packets.ConnackBanned, packets.ConnackServerMoved,
+	} {
+		if !final(refusal(reason)) {
+			t.Errorf("%#x is not final", reason)
+		}
+	}
+	if final(refusal(packets.ConnackSuccess)) || final(errDenied) {
+		t.Error("final without a refusal")
+	}
+}
+
+func TestConnectGivesUpOnTransientRefusal(t *testing.T) {
+	t.Parallel()
+	broker := newFakeBroker(t, int32(packets.ConnackServerBusy))
 	start := time.Now()
-	err := Dial(ctx, Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: time.Minute}, noop)
-	if _, refused := errors.AsType[*autopaho.ConnackError](err); !refused || time.Since(start) > 10*time.Second {
+	err := Dial(t.Context(), Conn{BrokerURL: "mqtt://" + broker.Addr().String(), Timeout: 1500 * time.Millisecond}, noop)
+	if refusal, refused := errors.AsType[*autopaho.ConnackError](err); !refused ||
+		refusal.ReasonCode != packets.ConnackServerBusy || time.Since(start) < 1500*time.Millisecond {
 		t.Fatal(time.Since(start), err)
 	}
 }
