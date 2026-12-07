@@ -61,7 +61,7 @@ func (s *Session) plan(o *Options) (planned, error) {
 	if err != nil {
 		return p, err
 	}
-	p.items = Compare(targets, p.view.states)
+	p.items = Compare(targets, coordinatorAddress(p.view.devices), p.view.states)
 	return p, nil
 }
 
@@ -388,7 +388,7 @@ func (s *Session) report(ctx context.Context, o *Options, it Item) (outcome, err
 	}
 	ok, err = s.await(ctx, o.Timeouts.Inventory, func() bool {
 		i := slices.IndexFunc(s.devices, func(d Device) bool { return d.Address == it.Address })
-		return i >= 0 && s.devices[i].compareReporting(r).Status == StatusOK
+		return i >= 0 && s.devices[i].compareReporting(r, coordinatorAddress(s.devices)).Status == StatusOK
 	})
 	if err != nil || !ok {
 		return outcome{"unconfirmed: " + devicesTopic + " does not show it", false}, err

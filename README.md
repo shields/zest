@@ -105,7 +105,10 @@ an error. Every rule must still match a device in the whole inventory.
 prints every desired value beside the reported one, as `ok`, `drift`,
 `missing` (the device's state has no such key) or `unreadable` (the device has
 no retained state). It writes nothing. Reporting is compared with the
-`configured_reportings` Zigbee2MQTT recorded, not read from the device.
+`configured_reportings` Zigbee2MQTT recorded, not read from the device. An entry
+with the desired values is still `drift` unless Zigbee2MQTT also records the
+cluster bound to the coordinator on that endpoint: a device sends a report only
+where its binding table points.
 
 Zigbee2MQTT publishes a device's state retained only with the device option
 `retain: true`, and zest reads the default `zigbee2mqtt` base topic only.
@@ -133,9 +136,9 @@ only logged. A different value therefore shows that the device did not keep the
 write, and the same value is reported as
 `set; Zigbee2MQTT's state shows <value>`, not as confirmed. Reporting goes to
 `bridge/request/device/reporting/configure` and is confirmed by the response and
-by the inventory Zigbee2MQTT republishes. Configuring reporting also binds the
-cluster to the coordinator. Zest does not remove reporting that the file stops
-listing.
+by the inventory Zigbee2MQTT republishes. Zigbee2MQTT binds the cluster to the
+coordinator before configuring reporting, so the same request restores a lost
+binding. Zest does not remove reporting that the file stops listing.
 
 A Zigbee2MQTT Reconfigure, a re-pair, a firmware update (after which Zigbee2MQTT
 interviews and configures the device again) or a new converter version resets

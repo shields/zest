@@ -359,8 +359,10 @@ func (d *Device) supports(r Reporting) string {
 
 // Compare reports every desired value against Zigbee2MQTT's cached state and
 // reporting. States are keyed by friendly name; a device without one is
-// unreadable.
-func Compare(targets []Target, states map[string]map[string]any) []Item {
+// unreadable. Reporting matches only while its cluster is bound to the
+// coordinator, whose address is given, since a report goes only where the
+// device's binding table sends it.
+func Compare(targets []Target, coordinator string, states map[string]map[string]any) []Item {
 	var items []Item
 	for _, t := range targets {
 		state, readable := states[t.Device.Name]
@@ -384,18 +386,19 @@ func Compare(targets []Target, states map[string]map[string]any) []Item {
 			items = append(items, item)
 		}
 		for i := range t.Reporting {
-			items = append(items, t.Device.compareReporting(&t.Reporting[i]))
+			items = append(items, t.Device.compareReporting(&t.Reporting[i], coordinator))
 		}
 	}
 	return items
 }
 
-func (d *Device) compareReporting(r *Desired) Item {
+func (d *Device) compareReporting(r *Desired, coordinator string) Item {
 	item := Item{
 		Device: d.Name, Address: d.Address, Key: r.key(), Desired: r.describe(), Rule: r.Rule, Reporting: r,
 		Status: StatusMissing, Actual: "-",
 	}
-	for _, seen := range d.Endpoints[strconv.Itoa(r.Endpoint)].Reporting {
+	ep := d.Endpoints[strconv.Itoa(r.Endpoint)]
+	for _, seen := range ep.Reporting {
 		if seen.Cluster != r.Cluster || format(seen.Attribute) != r.Attribute {
 			continue
 		}
@@ -404,6 +407,14 @@ func (d *Device) compareReporting(r *Desired) Item {
 		if seen.Min == r.Min && seen.Max == r.Max && (r.Change == nil || equal(*r.Change, seen.Change, 0)) {
 			item.Status = StatusOK
 		}
+	}
+	bound := slices.ContainsFunc(ep.Bindings, func(b Binding) bool {
+		return coordinator != "" && b.Cluster == r.Cluster && b.Target.Type == "endpoint" &&
+			strings.EqualFold(b.Target.Address, coordinator)
+	})
+	if item.Status != StatusMissing && !bound {
+		item.Actual += ", not bound to the coordinator"
+		item.Status = StatusDrift
 	}
 	return item
 }
