@@ -147,6 +147,9 @@ func ParseState(data []byte) (map[string]any, error) {
 // features are nested inside it, so they are not top-level keys.
 func (d *Device) properties() map[string]Expose {
 	out := map[string]Expose{}
+	if d.Definition == nil {
+		return out
+	}
 	var walk func([]Expose)
 	walk = func(exposes []Expose) {
 		for _, e := range exposes {
@@ -159,11 +162,4 @@ func (d *Device) properties() map[string]Expose {
 	}
 	walk(d.Definition.Exposes)
 	return out
-}
-
-func (d *Device) model() string {
-	if d.Definition == nil {
-		return ""
-	}
-	return d.Definition.Model
 }

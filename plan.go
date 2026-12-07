@@ -80,9 +80,12 @@ type Item struct {
 
 // Resolve matches rules to devices and validates every desired value against
 // what the device exposes. Devices a pattern matched but that cannot be
-// configured are skipped with a note; naming one explicitly is an error. Only,
-// if not empty, narrows the result to devices whose name matches it, and is an
-// error if that leaves none.
+// configured are skipped with a note; naming one explicitly is an error. A
+// device Zigbee2MQTT does not support still gets its reporting, but not its
+// settings, which would be checked against a definition that Zigbee2MQTT
+// generated; such a device counts as matched by a rule only if the rule has
+// reporting. Only, if not empty, narrows the result to devices whose name
+// matches it, and is an error if that leaves none.
 func Resolve(c *Config, devices []Device, only string) ([]Target, []string, error) {
 	if _, err := path.Match(only, ""); err != nil {
 		return nil, nil, fmt.Errorf("%w: bad device pattern %q", ErrPlan, only)
@@ -105,6 +108,19 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 				}
 				continue
 			}
+			rule := r
+			if why := unsettable(&d); why != "" && len(r.Settings) > 0 {
+				if r.names(d.Name) {
+					problems = append(problems, fmt.Sprintf("%s: %s is %s", label, d.Name, why))
+					continue
+				}
+				rule.Settings = nil
+				if len(r.Reporting) == 0 {
+					notes = append(notes, fmt.Sprintf("%s: skipped %s, which is %s", label, d.Name, why))
+					continue
+				}
+				notes = append(notes, fmt.Sprintf("%s: skipped settings of %s, which is %s", label, d.Name, why))
+			}
 			matched++
 			if only != "" && !globMatch(only, d.Name) {
 				continue
@@ -114,7 +130,7 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 				t = &Target{Device: d}
 				byAddress[d.Address] = t
 			}
-			problems = append(problems, t.add(label, r, reserved)...)
+			problems = append(problems, t.add(label, rule, reserved)...)
 		}
 		if matched == 0 {
 			problems = append(problems, label+": matches no device")
@@ -142,7 +158,7 @@ func ruleLabel(i int, r Rule) string {
 }
 
 func (r *Rule) matches(d *Device) bool {
-	if len(r.Match.Model) > 0 && !slices.Contains(r.Match.Model, d.model()) {
+	if len(r.Match.Model) > 0 && (d.Definition == nil || !slices.Contains(r.Match.Model, d.Definition.Model)) {
 		return false
 	}
 	if len(r.Match.Name) > 0 && !slices.ContainsFunc(r.Match.Name, func(p string) bool { return globMatch(p, d.Name) }) {
@@ -168,13 +184,21 @@ func unusable(d *Device) string {
 		return "disabled"
 	case d.InterviewState != "SUCCESSFUL":
 		return "not interviewed"
-	case d.Definition == nil || !d.Supported:
-		return "not supported by Zigbee2MQTT"
 	case d.Power == "Battery":
 		return "battery powered"
 	default:
 		return ""
 	}
+}
+
+// unsettable says why a device that is otherwise usable cannot have settings:
+// Zigbee2MQTT generated its definition, or published none, so its exposes need
+// not match the device.
+func unsettable(d *Device) string {
+	if d.Definition == nil || !d.Supported {
+		return "not supported by Zigbee2MQTT"
+	}
+	return ""
 }
 
 func (t *Target) add(label string, r Rule, reserved List) []string {
