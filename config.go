@@ -40,13 +40,28 @@ var attributeName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 var defaultReserved = List{"brightness", "color", "color_mode", "color_temp", "effect", "state", "transition"}
 
 // Config is the desired state: rules applied in order, the later rule winning
-// for the same device and key. Reserved names more keys that no rule may set,
-// such as a value a home controller changes as conditions change, which a fixed
-// value would fight. The keys in defaultReserved, of live state and of a single
-// command, are always reserved.
+// for the same device and key, and the members of groups. Reserved names more
+// keys that no rule may set, such as a value a home controller changes as
+// conditions change, which a fixed value would fight. The keys in
+// defaultReserved, of live state and of a single command, are always reserved.
 type Config struct {
-	Reserved List   `yaml:"reserved"`
-	Rules    []Rule `yaml:"rules"`
+	Reserved List        `yaml:"reserved"`
+	Groups   []GroupDecl `yaml:"groups"`
+	Rules    []Rule      `yaml:"rules"`
+}
+
+// GroupDecl is a Zigbee2MQTT group, which must already exist, and the device
+// endpoints that should be its members.
+type GroupDecl struct {
+	Name    string       `yaml:"name"`
+	Members []MemberDecl `yaml:"members"`
+}
+
+// MemberDecl selects the devices whose friendly name matches a pattern in Name,
+// and the endpoint of each that joins the group.
+type MemberDecl struct {
+	Name     List `yaml:"name"`
+	Endpoint int  `yaml:"endpoint"`
 }
 
 // Rule selects devices and gives the settings and reporting they should have.
@@ -126,8 +141,8 @@ func (c *Config) reservedKeys() List {
 }
 
 func (c *Config) lint() error {
-	if len(c.Rules) == 0 {
-		return fmt.Errorf("%w: no rules", ErrConfig)
+	if len(c.Rules) == 0 && len(c.Groups) == 0 {
+		return fmt.Errorf("%w: no rules or groups", ErrConfig)
 	}
 	reserved := c.reservedKeys()
 	var problems []string
@@ -145,10 +160,55 @@ func (c *Config) lint() error {
 			problems = append(problems, label+": "+p)
 		}
 	}
+	problems = append(problems, c.groupProblems()...)
 	if len(problems) > 0 {
 		return fmt.Errorf("%w:\n  %s", ErrConfig, strings.Join(problems, "\n  "))
 	}
 	return nil
+}
+
+// needsGroups reports whether checking the file needs bridge/groups.
+func (c *Config) needsGroups() bool {
+	return len(c.Groups) > 0
+}
+
+func (c *Config) groupProblems() []string {
+	var out []string
+	seen := map[string]bool{}
+	for i, g := range c.Groups {
+		label := fmt.Sprintf("group %d", i+1)
+		switch {
+		case g.Name == "":
+			out = append(out, label+": empty name")
+		case seen[g.Name]:
+			out = append(out, fmt.Sprintf("%s: %s is declared twice", label, g.Name))
+		default:
+		}
+		seen[g.Name] = true
+		if g.Name != "" {
+			label += fmt.Sprintf(" (%s)", g.Name)
+		}
+		for _, m := range g.Members {
+			out = append(out, m.problems(label)...)
+		}
+	}
+	return out
+}
+
+func (m MemberDecl) problems(label string) []string {
+	var out []string
+	if len(m.Name) == 0 {
+		out = append(out, label+": a member needs a name")
+	}
+	for _, pattern := range m.Name {
+		if _, err := path.Match(pattern, ""); err != nil {
+			out = append(out, fmt.Sprintf("%s: bad name pattern %q", label, pattern))
+		}
+	}
+	if m.Endpoint < 1 || m.Endpoint > 240 {
+		out = append(out, fmt.Sprintf("%s: member %s: endpoint must be 1 to 240", label, strings.Join(m.Name, ", ")))
+	}
+	return out
 }
 
 func (r *Rule) problems(reserved List) []string {

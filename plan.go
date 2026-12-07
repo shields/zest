@@ -39,6 +39,18 @@ const (
 	StatusDrift      Status = "drift"
 	StatusMissing    Status = "missing"
 	StatusUnreadable Status = "unreadable"
+	StatusBlocked    Status = "blocked"
+	StatusExtra      Status = "extra"
+)
+
+// defaultBindGroup is the id of the group Zigbee2MQTT keeps named
+// default_bind_group.
+const defaultBindGroup = 901
+
+const (
+	memberText     = "member"
+	jsonEndpoint   = "endpoint"
+	targetEndpoint = "endpoint"
 )
 
 // Setting is one desired value for a device, from the last rule that set it.
@@ -64,7 +76,41 @@ type Desired struct {
 	Rule string
 }
 
-// Item is one comparison in a check.
+// DesiredMember is one device endpoint that should be in a group. A member that
+// cannot be written has a Blocked reason; an entry that matches no device has
+// the entry's patterns for Name and no Address.
+type DesiredMember struct {
+	Group    string
+	GroupID  int
+	Name     string
+	Address  string
+	Endpoint int
+	Blocked  string
+}
+
+type memberKey struct {
+	group    string
+	address  string
+	endpoint int
+}
+
+func newMemberKey(group, address string, endpoint int) memberKey {
+	return memberKey{group, strings.ToLower(address), endpoint}
+}
+
+// Plan is everything the rules and groups want of the devices present.
+type Plan struct {
+	Targets []Target
+	Members []DesiredMember
+
+	only     string
+	groups   []string
+	declared map[memberKey]bool
+	inv      Inventory
+}
+
+// Item is one comparison in a check. Others names the devices besides Device
+// that a write reaches.
 type Item struct {
 	Device  string
 	Address string
@@ -73,9 +119,35 @@ type Item struct {
 	Actual  string
 	Rule    string
 	Status  Status
+	Others  []string
 
 	Setting   *Setting
 	Reporting *Desired
+	Member    *DesiredMember
+}
+
+type kind int
+
+const (
+	kindExtra kind = iota
+	kindSetting
+	kindReporting
+	kindMember
+)
+
+// kind says what a write of the item would be; an item with nothing to write
+// is an extra.
+func (it *Item) kind() kind {
+	switch {
+	case it.Setting != nil:
+		return kindSetting
+	case it.Reporting != nil:
+		return kindReporting
+	case it.Member != nil:
+		return kindMember
+	default:
+		return kindExtra
+	}
 }
 
 // Resolve matches rules to devices and validates every desired value against
@@ -85,10 +157,13 @@ type Item struct {
 // settings, which would be checked against a definition that Zigbee2MQTT
 // generated; such a device counts as matched by a rule only if the rule has
 // reporting. Only, if not empty, narrows the result to devices whose name
-// matches it, and is an error if that leaves none.
-func Resolve(c *Config, devices []Device, only string) ([]Target, []string, error) {
+// matches it, and is an error if that leaves none. A group the file declares
+// must exist; a member entry that matches no device, or names one that cannot
+// join, is blocked rather than an error, and a pattern that matches such a
+// device skips it with a note.
+func Resolve(c *Config, inv Inventory, only string) (Plan, []string, error) {
 	if _, err := path.Match(only, ""); err != nil {
-		return nil, nil, fmt.Errorf("%w: bad device pattern %q", ErrPlan, only)
+		return Plan{}, nil, fmt.Errorf("%w: bad device pattern %q", ErrPlan, only)
 	}
 	var notes, problems []string
 	reserved := c.reservedKeys()
@@ -96,7 +171,7 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 	for i, r := range c.Rules {
 		label := ruleLabel(i, r)
 		matched := 0
-		for _, d := range devices {
+		for _, d := range inv.Devices {
 			if !r.matches(&d) {
 				continue
 			}
@@ -136,18 +211,94 @@ func Resolve(c *Config, devices []Device, only string) ([]Target, []string, erro
 			problems = append(problems, label+": matches no device")
 		}
 	}
-	if only != "" && len(byAddress) == 0 {
+	plan := Plan{only: only, declared: map[memberKey]bool{}, inv: inv}
+	groupNotes, groupProblems := plan.addMembers(c.Groups)
+	notes = append(notes, groupNotes...)
+	problems = append(problems, groupProblems...)
+	if only != "" && len(byAddress) == 0 && len(plan.Members) == 0 {
 		problems = append(problems, fmt.Sprintf("-device %q matches none of the devices the rules select", only))
 	}
 	if len(problems) > 0 {
-		return nil, notes, fmt.Errorf("%w:\n  %s", ErrPlan, strings.Join(problems, "\n  "))
+		return Plan{}, notes, fmt.Errorf("%w:\n  %s", ErrPlan, strings.Join(problems, "\n  "))
 	}
-	targets := make([]Target, 0, len(byAddress))
+	plan.Targets = make([]Target, 0, len(byAddress))
 	for _, t := range byAddress {
-		targets = append(targets, *t)
+		plan.Targets = append(plan.Targets, *t)
 	}
-	slices.SortFunc(targets, func(a, b Target) int { return cmp.Compare(a.Device.Name, b.Device.Name) })
-	return targets, notes, nil
+	slices.SortFunc(plan.Targets, func(a, b Target) int { return cmp.Compare(a.Device.Name, b.Device.Name) })
+	slices.SortFunc(plan.Members, func(a, b DesiredMember) int {
+		return cmp.Or(cmp.Compare(a.Group, b.Group), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Endpoint, b.Endpoint),
+			cmp.Compare(a.Address, b.Address))
+	})
+	return plan, notes, nil
+}
+
+// addMembers resolves the declared groups' members into the plan. A member
+// that passes the device filter is added; every one that could join is also
+// recorded as declared, so that the filter does not make it look undeclared.
+// An entry that names a device exactly is added even where a pattern of an
+// earlier entry skipped the same device and endpoint.
+func (p *Plan) addMembers(groups []GroupDecl) (notes, problems []string) {
+	added := map[memberKey]bool{}
+	note := func(text string) {
+		if !slices.Contains(notes, text) {
+			notes = append(notes, text)
+		}
+	}
+	for _, g := range groups {
+		i := slices.IndexFunc(p.inv.Groups, func(o Group) bool { return o.Name == g.Name })
+		if i < 0 {
+			problems = append(problems, fmt.Sprintf("group %s: Zigbee2MQTT has no such group", g.Name))
+			continue
+		}
+		p.groups = append(p.groups, g.Name)
+		label := "group " + g.Name
+		for _, m := range g.Members {
+			matched := false
+			for _, d := range p.inv.Devices {
+				if !slices.ContainsFunc(m.Name, func(pattern string) bool { return globMatch(pattern, d.Name) }) {
+					continue
+				}
+				matched = true
+				why := unusable(&d)
+				if _, ok := d.Endpoints[strconv.Itoa(m.Endpoint)]; why == "" && !ok {
+					why = fmt.Sprintf("has no endpoint %d", m.Endpoint)
+				} else if why != "" {
+					why = "is " + why
+				}
+				key := newMemberKey(g.Name, d.Address, m.Endpoint)
+				if why != "" && !slices.Contains(m.Name, d.Name) {
+					if d.Power == "Battery" && inactive(&d) == "" {
+						p.declared[key] = true
+					}
+					note(fmt.Sprintf("%s: skipped %s, which %s", label, d.Name, why))
+					continue
+				}
+				want := DesiredMember{
+					Group: g.Name, GroupID: p.inv.Groups[i].ID, Name: d.Name, Address: d.Address,
+					Endpoint: m.Endpoint,
+				}
+				if why != "" {
+					want.Blocked = "device " + why
+				}
+				p.declared[key] = true
+				if added[key] {
+					continue
+				}
+				added[key] = true
+				if p.only == "" || globMatch(p.only, d.Name) {
+					p.Members = append(p.Members, want)
+				}
+			}
+			if !matched && p.only == "" {
+				p.Members = append(p.Members, DesiredMember{
+					Group: g.Name, GroupID: p.inv.Groups[i].ID, Name: strings.Join(m.Name, ", "),
+					Endpoint: m.Endpoint, Blocked: "matches no device",
+				})
+			}
+		}
+	}
+	return notes, problems
 }
 
 func ruleLabel(i int, r Rule) string {
@@ -177,6 +328,18 @@ func globMatch(pattern, name string) bool {
 }
 
 func unusable(d *Device) string {
+	if why := inactive(d); why != "" {
+		return why
+	}
+	if d.Power == "Battery" {
+		return "battery powered"
+	}
+	return ""
+}
+
+// inactive says why a device is not one that Zigbee2MQTT can be asked to do
+// anything with.
+func inactive(d *Device) string {
 	switch {
 	case d.Type == "Coordinator":
 		return "the coordinator"
@@ -184,8 +347,6 @@ func unusable(d *Device) string {
 		return "disabled"
 	case d.InterviewState != "SUCCESSFUL":
 		return "not interviewed"
-	case d.Power == "Battery":
-		return "battery powered"
 	default:
 		return ""
 	}
@@ -361,10 +522,12 @@ func (d *Device) supports(r Reporting) string {
 // reporting. States are keyed by friendly name; a device without one is
 // unreadable. Reporting matches only while its cluster is bound to the
 // coordinator, whose address is given, since a report goes only where the
-// device's binding table sends it.
-func Compare(targets []Target, coordinator string, states map[string]map[string]any) []Item {
+// device's binding table sends it. Members are compared with the groups
+// Zigbee2MQTT lists. If the file declares groups, every group, and every member
+// of one, that it does not declare is reported as extra.
+func Compare(p Plan, coordinator string, states map[string]map[string]any) []Item {
 	var items []Item
-	for _, t := range targets {
+	for _, t := range p.Targets {
 		state, readable := states[t.Device.Name]
 		for i := range t.Settings {
 			s := &t.Settings[i]
@@ -389,6 +552,68 @@ func Compare(targets []Target, coordinator string, states map[string]map[string]
 			items = append(items, t.Device.compareReporting(&t.Reporting[i], coordinator))
 		}
 	}
+	for i := range p.Members {
+		items = append(items, p.compareMember(&p.Members[i]))
+	}
+	return append(items, p.extras()...)
+}
+
+func (p *Plan) compareMember(m *DesiredMember) Item {
+	item := Item{
+		Device: m.Name, Address: m.Address, Key: memberLabel(m.Group, m.Endpoint), Desired: memberText,
+		Rule: "group " + m.Group, Member: m, Actual: "-",
+	}
+	switch i := slices.IndexFunc(p.inv.Groups, func(g Group) bool { return g.Name == m.Group }); {
+	case m.Blocked != "":
+		item.Status, item.Actual = StatusBlocked, m.Blocked
+	case i >= 0 && p.inv.Groups[i].has(m.Address, m.Endpoint):
+		item.Status, item.Actual = StatusOK, memberText
+	default:
+		item.Status = StatusMissing
+	}
+	return item
+}
+
+func memberLabel(group string, endpoint int) string {
+	return fmt.Sprintf("member %d of %s", endpoint, group)
+}
+
+// extras lists what Zigbee2MQTT has that a file with groups does not declare.
+// Devices that cannot be asked to do anything are left out, and so are the
+// group rows when -device selects a device, since a group is none.
+func (p *Plan) extras() []Item {
+	if len(p.groups) == 0 {
+		return nil
+	}
+	var items []Item
+	for _, g := range p.inv.Groups {
+		if p.only == "" && g.ID != defaultBindGroup && !slices.Contains(p.groups, g.Name) {
+			items = append(items, Item{
+				Device: g.Name, Key: "group", Desired: "-", Actual: fmt.Sprintf("%d members", len(g.Members)),
+				Status: StatusExtra,
+			})
+		}
+		for _, m := range g.Members {
+			name := m.Address
+			isMember := func(d Device) bool { return strings.EqualFold(d.Address, m.Address) }
+			if i := slices.IndexFunc(p.inv.Devices, isMember); i >= 0 {
+				if inactive(&p.inv.Devices[i]) != "" {
+					continue
+				}
+				name = p.inv.Devices[i].Name
+			}
+			if p.declared[newMemberKey(g.Name, m.Address, m.Endpoint)] || (p.only != "" && !globMatch(p.only, name)) {
+				continue
+			}
+			items = append(items, Item{
+				Device: name, Address: m.Address, Key: memberLabel(g.Name, m.Endpoint), Desired: "-", Actual: memberText,
+				Status: StatusExtra,
+			})
+		}
+	}
+	slices.SortFunc(items, func(a, b Item) int {
+		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Key, b.Key))
+	})
 	return items
 }
 
@@ -409,7 +634,7 @@ func (d *Device) compareReporting(r *Desired, coordinator string) Item {
 		}
 	}
 	bound := slices.ContainsFunc(ep.Bindings, func(b Binding) bool {
-		return coordinator != "" && b.Cluster == r.Cluster && b.Target.Type == "endpoint" &&
+		return coordinator != "" && b.Cluster == r.Cluster && b.Target.Type == targetEndpoint &&
 			strings.EqualFold(b.Target.Address, coordinator)
 	})
 	if item.Status != StatusMissing && !bound {

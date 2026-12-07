@@ -75,13 +75,13 @@ var inventory = `[
 		"interview_state": "SUCCESSFUL", "definition": null, "endpoints": {}}
 ]`
 
-func devices(t *testing.T) []Device {
+func devices(t *testing.T) Inventory {
 	t.Helper()
 	d, err := ParseDevices([]byte(inventory))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d
+	return Inventory{Devices: d}
 }
 
 func config(t *testing.T, text string) *Config {

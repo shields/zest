@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -56,12 +57,20 @@ func (s *Session) plan(o *Options) (planned, error) {
 	if p.view, err = s.view(); err != nil {
 		return p, err
 	}
-	targets, notes, err := Resolve(o.Config, p.view.devices, o.Device)
+	if o.Config.needsGroups() {
+		if p.view.groupsErr != nil {
+			return p, p.view.groupsErr
+		}
+		if !p.view.inv.HaveGroups {
+			return p, errNoGroups
+		}
+	}
+	plan, notes, err := Resolve(o.Config, p.view.inv, o.Device)
 	p.notes = notes
 	if err != nil {
 		return p, err
 	}
-	p.items = Compare(targets, coordinatorAddress(p.view.devices), p.view.states)
+	p.items = Compare(plan, coordinatorAddress(p.view.inv.Devices), p.view.states)
 	return p, nil
 }
 
@@ -105,7 +114,7 @@ func (p *printer) table(items []Item) {
 			b.WriteString(strings.Repeat(" ", widths[i]-utf8.RuneCountInString(cell)+2))
 		}
 		b.WriteString(row[len(row)-1])
-		p.printf("%s\n", b.String())
+		p.printf("%s\n", strings.TrimRight(b.String(), " "))
 	}
 }
 
@@ -123,10 +132,35 @@ func Check(s *Session, o *Options) (bool, error) {
 		return false, err
 	}
 	out.table(p.items)
-	if slices.ContainsFunc(p.items, func(it Item) bool { return it.Reporting != nil }) {
-		out.printf("Reporting is compared with Zigbee2MQTT's record of it, not read from the devices.\n")
-	}
+	out.recorded(p.items)
 	return len(pending(p.items)) == 0, out.err
+}
+
+// recorded says which of the items are compared with Zigbee2MQTT's record
+// rather than with the device.
+func (p *printer) recorded(items []Item) {
+	var names []string
+	for _, k := range []struct {
+		name string
+		kind kind
+	}{{"reporting", kindReporting}, {"group membership", kindMember}} {
+		if slices.ContainsFunc(items, func(it Item) bool { return it.kind() == k.kind }) {
+			names = append(names, k.name)
+		}
+	}
+	switch len(names) {
+	case 0:
+	case 1:
+		p.printf("%s is compared with Zigbee2MQTT's record of it, not read from the devices.\n", capitalize(names[0]))
+	default:
+		p.printf("%s are compared with Zigbee2MQTT's record of them, not read from the devices.\n",
+			capitalize(strings.Join(names[:len(names)-1], ", ")+" and "+names[len(names)-1]))
+	}
+}
+
+func capitalize(s string) string {
+	r, n := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r)) + s[n:]
 }
 
 type outcome struct {
@@ -160,9 +194,11 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 	if out.failed() {
 		return false, nil
 	}
-	// Only a value that cannot be read counts as failed here: the next run
-	// writes a device that is updating its firmware.
-	clean := !slices.ContainsFunc(todo, func(it Item) bool { return it.Status == StatusUnreadable })
+	// Only a value that cannot be read, or that zest does not write, counts as
+	// failed here: the next run writes a device that is updating its firmware.
+	clean := !slices.ContainsFunc(todo, func(it Item) bool {
+		return it.Status == StatusUnreadable || it.Status == StatusBlocked || it.Status == StatusExtra
+	})
 	if len(writes) == 0 {
 		out.printf("Nothing can be written now.\n")
 		return clean, nil
@@ -199,28 +235,54 @@ func (s *Session) apply(ctx context.Context, o *Options, out *printer) (bool, er
 	return clean, nil
 }
 
+// updating names the first device a write of the item reaches that is among
+// the busy ones, and says whether it is one besides the item's own.
+func (it *Item) updating(busy []string) (string, bool) {
+	if slices.Contains(busy, it.Device) {
+		return it.Device, false
+	}
+	i := slices.IndexFunc(it.Others, func(name string) bool { return slices.Contains(busy, name) })
+	if i < 0 {
+		return "", false
+	}
+	return it.Others[i], true
+}
+
+func (it *Item) idle(busy []string) bool {
+	name, _ := it.updating(busy)
+	return name == ""
+}
+
+// writable drops what zest never writes, and what it cannot write now, with a
+// note naming the device that stands in the way.
 func (p planned) writable(todo []Item, out *printer) []Item {
 	busy := p.view.busy()
-	skip := func(it Item) string {
-		switch {
-		case slices.Contains(busy, it.Device):
-			return "has a firmware update in progress or queued, so nothing is written to it"
-		case it.Status == StatusUnreadable:
-			return "has no retained state, so its settings are not written"
+	skip := func(it Item) (string, string) {
+		if it.Status == StatusUnreadable {
+			return it.Device, "has no retained state, so its settings are not written"
+		}
+		switch name, other := it.updating(busy); {
+		case name == "":
+			return "", ""
+		case other:
+			return name, "has a firmware update in progress or queued, so nothing that reaches it is written"
 		default:
-			return ""
+			return name, "has a firmware update in progress or queued, so nothing is written to it"
 		}
 	}
-	notes := map[string]string{}
-	for _, it := range todo {
-		if why := skip(it); why != "" {
-			notes[it.Device] = why
+	writes := slices.DeleteFunc(slices.Clone(todo), func(it Item) bool {
+		return it.Status == StatusBlocked || it.Status == StatusExtra
+	})
+	notes := map[string]bool{}
+	for _, it := range writes {
+		if name, why := skip(it); name != "" {
+			notes[name+" "+why] = true
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(notes)) {
-		out.printf("note: %s %s\n", name, notes[name])
+	for _, note := range slices.Sorted(maps.Keys(notes)) {
+		out.printf("note: %s\n", note)
 	}
-	return slices.DeleteFunc(slices.Clone(todo), func(it Item) bool { return skip(it) != "" })
+	return slices.DeleteFunc(writes, func(it Item) bool { name, _ := skip(it); return name != "" })
 }
 
 type answer struct {
@@ -279,22 +341,33 @@ func (s *Session) step(ctx context.Context, o *Options, want Item) (outcome, err
 	if err != nil {
 		return outcome{}, err
 	}
-	i := slices.IndexFunc(p.items, func(it Item) bool { return it.Address == want.Address && it.Key == want.Key })
+	i := slices.IndexFunc(p.items, func(it Item) bool {
+		return it.Address == want.Address && it.Key == want.Key && it.kind() == want.kind()
+	})
 	if i < 0 {
 		return outcome{"not written: no longer planned", false}, nil
 	}
 	it := p.items[i]
+	busy := p.view.busy()
 	switch {
+	case it.Status == StatusBlocked:
+		return outcome{"not written: " + it.Actual, false}, nil
 	case it.Status == StatusOK:
 		return outcome{"already ok", true}, nil
 	case it.Status == StatusUnreadable:
 		return outcome{"not written: no state from the device", false}, nil
-	case slices.Contains(p.view.busy(), it.Device):
+	case !it.idle(busy):
 		return outcome{"not written: a firmware update is in progress or queued", true}, nil
-	case it.Setting != nil:
+	}
+	switch it.kind() {
+	case kindSetting:
 		return s.set(ctx, o, it)
-	default:
+	case kindReporting:
 		return s.report(ctx, o, it)
+	case kindMember:
+		return s.join(ctx, o, it)
+	default:
+		return outcome{"not written: zest reports this and removes nothing", false}, nil
 	}
 }
 
@@ -354,37 +427,58 @@ func (s *Session) set(ctx context.Context, o *Options, it Item) (outcome, error)
 	}
 }
 
-// report configures reporting and confirms it from the inventory, which
-// Zigbee2MQTT republishes with the new entry.
-func (s *Session) report(ctx context.Context, o *Options, it Item) (outcome, error) {
-	r := it.Reporting
+// ask sends a request and waits for the answer that carries its transaction.
+// The answer is meaningful only if the second result is true.
+func (s *Session) ask(
+	ctx context.Context, topic string, body map[string]any, timeout time.Duration,
+) (response, bool, error) {
 	s.mu.Lock()
 	s.requests++
 	tx := s.token + "-" + strconv.Itoa(s.requests)
 	s.mu.Unlock()
-	body := map[string]any{
-		"id": it.Address, "endpoint": r.Endpoint, "cluster": r.Cluster, "attribute": r.Attribute,
-		"minimum_report_interval": r.Min, "maximum_report_interval": r.Max, "transaction": tx,
-	}
-	if r.Change != nil {
-		body["reportable_change"] = *r.Change
-	}
-	if err := s.publish(ctx, root+reportingTopic, body); err != nil {
-		return outcome{}, err
+	body["transaction"] = tx
+	if err := s.publish(ctx, root+topic, body); err != nil {
+		return response{}, false, err
 	}
 	var answer response
-	ok, err := s.await(ctx, o.Timeouts.Reporting, func() bool {
+	ok, err := s.await(ctx, timeout, func() bool {
 		var found bool
 		answer, found = s.responses[tx]
 		return found
 	})
+	return answer, ok, err
+}
+
+// failure is the outcome of a request that got no answer, or one that is not
+// ok.
+func (r response) failure(answered bool) (outcome, bool) {
 	switch {
-	case err != nil:
+	case !answered:
+		return outcome{"failed: Zigbee2MQTT did not answer", false}, true
+	case r.Status != "ok":
+		return outcome{"failed: " + r.Error, false}, true
+	default:
+		return outcome{}, false
+	}
+}
+
+// report configures reporting and confirms it from the inventory, which
+// Zigbee2MQTT republishes with the new entry.
+func (s *Session) report(ctx context.Context, o *Options, it Item) (outcome, error) {
+	r := it.Reporting
+	body := map[string]any{
+		"id": it.Address, jsonEndpoint: r.Endpoint, "cluster": r.Cluster, "attribute": r.Attribute,
+		"minimum_report_interval": r.Min, "maximum_report_interval": r.Max,
+	}
+	if r.Change != nil {
+		body["reportable_change"] = *r.Change
+	}
+	answer, ok, err := s.ask(ctx, reportingTopic, body, o.Timeouts.Reporting)
+	if err != nil {
 		return outcome{}, err
-	case !ok:
-		return outcome{"failed: Zigbee2MQTT did not answer", false}, nil
-	case answer.Status != "ok":
-		return outcome{"failed: " + answer.Error, false}, nil
+	}
+	if failed, bad := answer.failure(ok); bad {
+		return failed, nil
 	}
 	ok, err = s.await(ctx, o.Timeouts.Inventory, func() bool {
 		i := slices.IndexFunc(s.devices, func(d Device) bool { return d.Address == it.Address })
@@ -392,6 +486,28 @@ func (s *Session) report(ctx context.Context, o *Options, it Item) (outcome, err
 	})
 	if err != nil || !ok {
 		return outcome{"unconfirmed: " + devicesTopic + " does not show it", false}, err
+	}
+	return outcome{"confirmed", true}, nil
+}
+
+// join adds a device endpoint to a group. Zigbee2MQTT answers before it
+// republishes bridge/groups, so the answer alone does not confirm it.
+func (s *Session) join(ctx context.Context, o *Options, it Item) (outcome, error) {
+	m := it.Member
+	body := map[string]any{"group": m.GroupID, "device": it.Address, jsonEndpoint: m.Endpoint}
+	answer, ok, err := s.ask(ctx, memberTopic, body, o.Timeouts.Member)
+	if err != nil {
+		return outcome{}, err
+	}
+	if failed, bad := answer.failure(ok); bad {
+		return failed, nil
+	}
+	ok, err = s.await(ctx, o.Timeouts.Inventory, func() bool {
+		i := slices.IndexFunc(s.groups, func(g Group) bool { return g.Name == m.Group })
+		return i >= 0 && s.groups[i].has(it.Address, m.Endpoint)
+	})
+	if err != nil || !ok {
+		return outcome{"unconfirmed: " + groupsTopic + " does not show it", false}, err
 	}
 	return outcome{"confirmed", true}, nil
 }

@@ -28,14 +28,19 @@ const (
 	root            = "zigbee2mqtt/"
 	bridgeTopic     = root + "bridge/state"
 	devicesTopic    = root + "bridge/devices"
+	groupsTopic     = root + "bridge/groups"
 	reportingTopic  = "bridge/request/device/reporting/configure"
 	reportingAnswer = root + "bridge/response/device/reporting/configure"
+	memberTopic     = "bridge/request/group/members/add"
+	memberAnswer    = root + "bridge/response/group/members/add"
 	syncTopic       = "zest/sync"
 )
 
 var (
 	errOffline  = errors.New("Zigbee2MQTT is not online")
 	errNoBridge = errors.New(bridgeTopic + " was not delivered: Zigbee2MQTT has not published it, " +
+		"or the broker does not let this user read it")
+	errNoGroups = errors.New(groupsTopic + " was not delivered: Zigbee2MQTT has not published it, " +
 		"or the broker does not let this user read it")
 )
 
@@ -45,18 +50,28 @@ type Timeouts struct {
 	Set       time.Duration
 	Get       time.Duration
 	Reporting time.Duration
+	Member    time.Duration
 	Inventory time.Duration
 }
 
 // DefaultTimeouts allow for herdsman's 10 s request timeout and its retries.
 var DefaultTimeouts = Timeouts{
 	Sync: 15 * time.Second, Set: 20 * time.Second, Get: 20 * time.Second,
-	Reporting: 30 * time.Second, Inventory: 10 * time.Second,
+	Reporting: 30 * time.Second, Member: 30 * time.Second, Inventory: 10 * time.Second,
 }
 
+type answerData struct {
+	Clusters []string `json:"clusters"`
+	Failed   []any    `json:"failed"`
+}
+
+// response is the answer to a request, whatever its topic. Clusters and Failed
+// are those of a bind answer's data.
 type response struct {
-	Status string
-	Error  string
+	Status   string
+	Error    string
+	Clusters []string
+	Failed   []any
 }
 
 // Session mirrors Zigbee2MQTT's retained inventory and device states. A
@@ -73,6 +88,9 @@ type Session struct {
 	synced      bool
 	bridge      string
 	devices     []Device
+	groups      []Group
+	haveGroups  bool
+	groupsErr   error
 	inventories int
 	states      map[string][]byte
 	counts      map[string]int
@@ -151,20 +169,26 @@ func (s *Session) handle(p Packet) {
 		}
 		s.devices = devices
 		s.inventories++
-	case reportingAnswer:
+	case groupsTopic:
+		groups, err := ParseGroups(p.Payload)
+		s.groups, s.haveGroups, s.groupsErr = groups, err == nil, err
+	case reportingAnswer, memberAnswer:
 		if p.Retain {
 			return
 		}
 		var envelope struct {
-			Status      string `json:"status"`
-			Error       string `json:"error"`
-			Transaction any    `json:"transaction"`
+			Status      string     `json:"status"`
+			Error       string     `json:"error"`
+			Transaction any        `json:"transaction"`
+			Data        answerData `json:"data"`
 		}
 		if err := unmarshal(p.Payload, &envelope); err != nil {
-			s.err = fmt.Errorf("%s: %w", reportingAnswer, err)
+			s.err = fmt.Errorf("%s: %w", p.Topic, err)
 			return
 		}
-		s.responses[format(envelope.Transaction)] = response{envelope.Status, envelope.Error}
+		s.responses[format(envelope.Transaction)] = response{
+			envelope.Status, envelope.Error, envelope.Data.Clusters, envelope.Data.Failed,
+		}
 	default:
 		name, ok := strings.CutPrefix(p.Topic, root)
 		if ok && !strings.HasPrefix(name, "bridge/") {
@@ -205,8 +229,12 @@ func (s *Session) await(ctx context.Context, d time.Duration, ready func() bool)
 // view is a consistent copy of the inventory and the states of its devices.
 // A device whose state is absent or empty has no entry.
 type view struct {
-	devices []Device
-	states  map[string]map[string]any
+	inv    Inventory
+	states map[string]map[string]any
+
+	// groupsErr is why bridge/groups did not parse; only a file that declares
+	// groups needs it.
+	groupsErr error
 }
 
 func (s *Session) view() (view, error) {
@@ -216,7 +244,11 @@ func (s *Session) view() (view, error) {
 }
 
 func (s *Session) viewLocked() (view, error) {
-	v := view{devices: s.devices, states: map[string]map[string]any{}}
+	v := view{
+		inv:       Inventory{Devices: s.devices, Groups: s.groups, HaveGroups: s.haveGroups},
+		groupsErr: s.groupsErr,
+		states:    map[string]map[string]any{},
+	}
 	switch {
 	case s.err != nil:
 		return v, s.err
@@ -250,7 +282,7 @@ func (s *Session) stateLocked(name string) (map[string]any, error) {
 // commands from a home controller do during a transfer.
 func (v view) busy() []string {
 	var out []string
-	for _, d := range v.devices {
+	for _, d := range v.inv.Devices {
 		if update, ok := v.states[d.Name]["update"].(map[string]any); ok {
 			if state := update["state"]; state == "updating" || state == "scheduled" {
 				out = append(out, d.Name)
