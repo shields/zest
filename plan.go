@@ -232,7 +232,7 @@ func validate(props map[string]Expose, reserved List, key string, value any) (Ex
 	switch {
 	case !ok:
 		return e, key + " is not exposed"
-	case slices.Contains(reserved, e.Name):
+	case slices.Contains(reserved, e.Name) || slices.Contains(reserved, key):
 		return e, key + " is reserved"
 	case e.Access&(accessState|accessSet) != accessState|accessSet:
 		return e, key + " is not both published and settable"

@@ -58,8 +58,8 @@ rules:
 		"reserved: [state, effect]": {"state", "effect"},
 	} {
 		c := config(t, text+"\nrules: [{match: {model: m}, settings: {a: 1}}]")
-		if c.Reserved == nil || !slices.Equal(c.Reserved, want) {
-			t.Errorf("%s: %#v", text, c.Reserved)
+		if !slices.Equal(c.Reserved, want) || !slices.Equal(c.reservedKeys(), slices.Concat(defaultReserved, want)) {
+			t.Errorf("%s: %#v", text, c.reservedKeys())
 		}
 	}
 }

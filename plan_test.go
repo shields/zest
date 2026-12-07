@@ -120,15 +120,15 @@ func TestResolveProblems(t *testing.T) {
 			t.Errorf("%s: %v", settings, err)
 		}
 	}
-	for text, want := range map[string]string{
-		"reserved: []":         "",
-		"reserved: [rampRate]": "",
-		"reserved: [state]":    "rule 1: hall/dimmer: state_l1 is reserved",
+	for _, tc := range []struct{ reserved, setting, want string }{
+		{"[]", "state_l1: 'ON'", "rule 1: hall/dimmer: state_l1 is reserved"},
+		{"[rampRate]", "state_l1: 'ON'", "rule 1: hall/dimmer: state_l1 is reserved"},
+		{"[lock]", "rampRate: 20", ""},
 	} {
-		c := config(t, text+"\nrules: [{match: {name: hall/dimmer}, settings: {state_l1: 'ON'}}]")
+		c := config(t, "reserved: "+tc.reserved+"\nrules: [{match: {name: hall/dimmer}, settings: {"+tc.setting+"}}]")
 		_, _, err := Resolve(c, devices(t), "")
-		if (want == "" && err != nil) || (want != "" && (err == nil || !strings.Contains(err.Error(), want))) {
-			t.Errorf("%s: %v", text, err)
+		if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
+			t.Errorf("%+v: %v", tc, err)
 		}
 	}
 	built := &Config{Rules: []Rule{{
@@ -136,6 +136,12 @@ func TestResolveProblems(t *testing.T) {
 	}}}
 	if _, _, err := Resolve(built, devices(t), ""); err == nil || !strings.Contains(err.Error(), "state_l1 is reserved") {
 		t.Errorf("a Config that did not come from Load: %v", err)
+	}
+	built = &Config{Reserved: List{"rampRate"}, Rules: []Rule{{
+		Match: Match{Name: List{"hall/dimmer"}}, Settings: map[string]any{"rampRate": 20},
+	}}}
+	if _, _, err := Resolve(built, devices(t), ""); err == nil || !strings.Contains(err.Error(), "rampRate is reserved") {
+		t.Errorf("a key added to reserved: %v", err)
 	}
 	for _, tc := range []struct{ rule, want string }{
 		{"{match: {model: NONE}, settings: {a: 1}}", "rule 1: matches no device"},
